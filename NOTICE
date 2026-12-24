@@ -1,0 +1,6 @@
+Catbot Studio V2
+Copyright 2026 David Morrison (Themastermoo)
+
+Licensed under the GNU Affero General Public License, Version 3 or later (`LICENSE`).
+Consumes Catbot V2's shared Apache-2.0 contract bricks over a strict one-way boundary
+and communicates with Catbot V2 strictly out-of-process on 127.0.0.1.

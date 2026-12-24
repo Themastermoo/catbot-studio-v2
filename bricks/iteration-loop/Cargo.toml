@@ -1,0 +1,21 @@
+[package]
+name = "iteration-loop"
+description = "Studio V2 Autonomous 2-Tier Concept-Art Iteration Loop: budgeted run cap N, dual-GPU lease choreography (16 GB AMD ComfyUI + 8 GB NVIDIA VLM), Stop button, and finalists."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+asset-bus = { workspace = true }
+chrono = { workspace = true }
+comfy-graph = { workspace = true }
+gpu-lease = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+visual-critic = { workspace = true }
+workflow-architect = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

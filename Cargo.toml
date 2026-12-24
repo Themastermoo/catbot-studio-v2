@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = [
+    "foundation/studio-foundation",
+    "bricks/workflow-architect",
+    "bricks/visual-critic",
+    "bricks/iteration-loop",
+    "crates/studio-engine",
+]
+
+[workspace.package]
+version = "0.2.0-alpha.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+
+[workspace.dependencies]
+axum = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# One-way dependency on Catbot V2's shared Apache-2.0 bricks (never the reverse).
+asset-bus = { path = "../CatbotV2/bricks/asset-bus" }
+catbot-connector-sdk = { path = "../CatbotV2/bricks/catbot-connector-sdk" }
+comfy-graph = { path = "../CatbotV2/bricks/comfy-graph" }
+gpu-lease = { path = "../CatbotV2/bricks/gpu-lease" }
+sql-ledger = { path = "../CatbotV2/bricks/sql-ledger" }
+
+studio-foundation = { path = "foundation/studio-foundation" }
+workflow-architect = { path = "bricks/workflow-architect" }
+visual-critic = { path = "bricks/visual-critic" }

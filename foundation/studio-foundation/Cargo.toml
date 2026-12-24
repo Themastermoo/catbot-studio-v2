@@ -1,0 +1,15 @@
+[package]
+name = "studio-foundation"
+description = "Thin Catbot Studio V2 foundation: WAL studio.db via shared sql-ledger, studio.lock ownership, and expansion.v2 manifest verification."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+catbot-connector-sdk = { workspace = true }
+chrono = { workspace = true }
+sql-ledger = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

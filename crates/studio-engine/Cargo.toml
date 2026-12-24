@@ -1,0 +1,13 @@
+[package]
+name = "studio-engine"
+description = "Out-of-process Catbot Studio V2 loopback engine (AGPL-3.0) answering /health, /tools, and /desk with x-catbot-expansion-key auth."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum = { workspace = true }
+catbot-connector-sdk = { workspace = true }
+serde_json = { workspace = true }
+studio-foundation = { workspace = true }
+tokio = { workspace = true }

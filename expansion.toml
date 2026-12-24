@@ -1,0 +1,14 @@
+# Catbot Studio V2 expansion manifest (expansion.v2)
+id = "studio"
+name = "Catbot Studio V2"
+version = "0.2.0-alpha.0"
+licence = "AGPL-3.0-or-later"
+works_with = ">=0.1.0-alpha.0, <1.0.0"
+summary = "Modular ComfyUI + VoiceStudio multi-modal studio with dual-GPU autonomous iteration and Blinds UI."
+engine = "studio-engine"
+
+[capabilities]
+gpu_lease = true
+team_bind = true
+asset_bus = true
+stream_events = true

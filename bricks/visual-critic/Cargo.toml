@@ -1,0 +1,12 @@
+[package]
+name = "visual-critic"
+description = "Studio V2 local-only Visual Critic brick ('Eyes'): grades renders against an Art Director's CreativeBrief and emits structured tweaks."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
