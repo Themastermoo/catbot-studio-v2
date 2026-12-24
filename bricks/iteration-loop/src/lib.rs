@@ -44,6 +44,8 @@ pub struct IterationOutcome {
     pub best_score: u8,
     pub saved_workflow_path: Option<PathBuf>,
     pub finalist_assets: Vec<AssetRecord>,
+    #[serde(skip)]
+    pub finalist_pngs: Vec<(String, u8, Vec<u8>)>,
     pub verdicts: Vec<CritiqueVerdict>,
 }
 
@@ -117,7 +119,7 @@ pub fn run_autonomous_iteration(
     let run_id = Uuid::new_v4();
     let mut current_prompt = format!("{}, {}", brief.prompt_goal, brief.style_notes);
     let mut verdicts = Vec::new();
-    let mut finalists: Vec<(u8, AssetRecord, PathBuf)> = Vec::new();
+    let mut finalists: Vec<(u8, AssetRecord, PathBuf, Vec<u8>)> = Vec::new();
     let mut stopped_early = false;
     let mut passed = false;
 
@@ -158,7 +160,7 @@ pub fn run_autonomous_iteration(
 
         // 3. Evaluate on the resident 8 GB VLM Critic.
         let verdict = critic.evaluate(brief, iter, &img_bytes);
-        finalists.push((verdict.score, asset, copy_path));
+        finalists.push((verdict.score, asset, copy_path, img_bytes));
         if let Some(ref delta) = verdict.prompt_delta {
             current_prompt = format!("{current_prompt}, {delta}");
         }
@@ -175,7 +177,12 @@ pub fn run_autonomous_iteration(
     finalists.sort_by_key(|a| std::cmp::Reverse(a.0));
     let best_score = finalists.first().map(|f| f.0).unwrap_or(0);
     let saved_workflow_path = finalists.first().map(|f| f.2.clone());
-    let finalist_assets = finalists.into_iter().take(2).map(|f| f.1).collect();
+    let mut finalist_assets = Vec::new();
+    let mut finalist_pngs = Vec::new();
+    for (score, asset, _wf, bytes) in finalists.into_iter().take(2) {
+        finalist_pngs.push((asset.filename.clone(), score, bytes));
+        finalist_assets.push(asset);
+    }
 
     Ok(IterationOutcome {
         run_id,
@@ -185,6 +192,7 @@ pub fn run_autonomous_iteration(
         best_score,
         saved_workflow_path,
         finalist_assets,
+        finalist_pngs,
         verdicts,
     })
 }

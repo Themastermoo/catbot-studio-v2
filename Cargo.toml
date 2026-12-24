@@ -15,7 +15,9 @@ license = "AGPL-3.0-or-later"
 
 [workspace.dependencies]
 axum = "0.8"
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "http2", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
@@ -33,3 +35,4 @@ sql-ledger = { path = "../CatbotV2/bricks/sql-ledger" }
 studio-foundation = { path = "foundation/studio-foundation" }
 workflow-architect = { path = "bricks/workflow-architect" }
 visual-critic = { path = "bricks/visual-critic" }
+iteration-loop = { path = "bricks/iteration-loop" }

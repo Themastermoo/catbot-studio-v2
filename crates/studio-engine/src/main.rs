@@ -1,28 +1,486 @@
 //! Catbot Studio V2 Out-of-Process Engine (`AGPL-3.0-or-later`).
 //!
 //! Speaks `expansion.v2` strictly on `127.0.0.1` (`CATBOT_EXPANSION_LISTEN`), enforces
-//! `x-catbot-expansion-key`, answers `/health` and `/tools`, and serves the Blinds Desk UI.
+//! `x-catbot-expansion-key`, wires live ComfyUI (`127.0.0.1:8188`) + live local Ollama VLM
+//! (`qwen3-vl:4b-instruct` on `127.0.0.1:11434`), and runs the dual-GPU autonomous concept-art loop.
 
+use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use axum::{
     Json, Router,
     extract::State,
     http::{HeaderMap, StatusCode},
     response::Html,
-    routing::get,
+    routing::{get, post},
 };
+use base64::Engine as _;
 use catbot_connector_sdk::{ToolDescriptor, protocol};
+use comfy_graph::{GraphNode, NodeCatalog, NodeInput, NodeSchema, WorkflowGraph};
+use gpu_lease::{
+    GpuDevice, GpuLeaseError, GpuLeasePort, InMemoryGpuBroker, LeaseGrant, LeaseRequest,
+    discover_local_gpus,
+};
+use iteration_loop::{BudgetedRunConfig, RenderEnginePort, run_autonomous_iteration};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use studio_foundation::StudioFoundation;
+use uuid::Uuid;
+use visual_critic::{CreativeBrief, CritiqueVerdict, VisualCriticPort};
 
 const MANIFEST_TOML: &str = include_str!("../../../expansion.toml");
 
 struct StudioState {
     expected_key: Option<String>,
-    _foundation: StudioFoundation,
+    comfy_url: String,
+    ollama_url: String,
+    critic_model: String,
+    host_url: Option<String>,
+    host_token: Option<String>,
+    http: reqwest::Client,
+    foundation: StudioFoundation,
+    stop_flag: Arc<AtomicBool>,
+}
+
+/// Live ComfyUI HTTP adapter implementing `RenderEnginePort`.
+struct ComfyUiLiveRenderer {
+    comfy_url: String,
+    client: reqwest::Client,
+    rt: tokio::runtime::Handle,
+    stop_flag: Arc<AtomicBool>,
+}
+
+impl RenderEnginePort for ComfyUiLiveRenderer {
+    fn render(&self, graph: &WorkflowGraph, iteration: u32) -> Result<Vec<u8>, String> {
+        let mut nodes = graph.nodes.clone();
+        // Vary KSampler seed cleanly per iteration so each round generates a fresh concept frame.
+        if let Some(sampler) = nodes.get_mut("5") {
+            let seed = (Uuid::new_v4().as_u128() % 2_147_483_000) as u64 + u64::from(iteration);
+            sampler
+                .inputs
+                .insert("seed".into(), NodeInput::Literal(json!(seed)));
+        }
+
+        let prompt_url = format!("{}/prompt", self.comfy_url.trim_end_matches('/'));
+        let payload = json!({
+            "prompt": nodes,
+            "client_id": "catbot-studio-v2"
+        });
+
+        self.rt.block_on(async {
+            let resp = self
+                .client
+                .post(&prompt_url)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| format!("ComfyUI POST /prompt failed: {e}"))?;
+            if !resp.status().is_success() {
+                let st = resp.status();
+                let txt = resp.text().await.unwrap_or_default();
+                return Err(format!("ComfyUI /prompt HTTP {st}: {txt}"));
+            }
+            let queued: Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("ComfyUI /prompt JSON error: {e}"))?;
+            let prompt_id = queued["prompt_id"]
+                .as_str()
+                .ok_or_else(|| format!("ComfyUI response missing prompt_id: {queued}"))?
+                .to_string();
+
+            let hist_url = format!("{}/history/{prompt_id}", self.comfy_url.trim_end_matches('/'));
+            let deadline = Instant::now() + Duration::from_secs(180);
+            let mut image_meta: Option<(String, String, String)> = None;
+
+            while Instant::now() < deadline {
+                if self.stop_flag.load(Ordering::SeqCst) {
+                    return Err("render cancelled by user stop flag".into());
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let hresp = self
+                    .client
+                    .get(&hist_url)
+                    .send()
+                    .await
+                    .map_err(|e| format!("ComfyUI history poll failed: {e}"))?;
+                if !hresp.status().is_success() {
+                    continue;
+                }
+                let hjson: Value = hresp.json().await.unwrap_or(Value::Null);
+                if let Some(entry) = hjson.get(&prompt_id)
+                    && let Some(outputs) = entry["outputs"].as_object()
+                {
+                    for node_out in outputs.values() {
+                        if let Some(arr) = node_out["images"].as_array()
+                            && let Some(first) = arr.first()
+                            && let Some(fname) = first["filename"].as_str()
+                        {
+                            let sub = first["subfolder"].as_str().unwrap_or("").to_string();
+                            let kind = first["type"].as_str().unwrap_or("output").to_string();
+                            image_meta = Some((fname.to_string(), sub, kind));
+                            break;
+                        }
+                    }
+                    if image_meta.is_some() {
+                        break;
+                    }
+                }
+            }
+
+            let (filename, subfolder, img_type) =
+                image_meta.ok_or_else(|| "timed out waiting for ComfyUI render output".to_string())?;
+            let view_url = format!(
+                "{}/view?filename={}&subfolder={}&type={}",
+                self.comfy_url.trim_end_matches('/'),
+                filename,
+                subfolder,
+                img_type
+            );
+            let img_resp = self
+                .client
+                .get(&view_url)
+                .send()
+                .await
+                .map_err(|e| format!("ComfyUI /view download failed: {e}"))?;
+            if !img_resp.status().is_success() {
+                return Err(format!("ComfyUI /view HTTP {}", img_resp.status()));
+            }
+            let bytes = img_resp
+                .bytes()
+                .await
+                .map_err(|e| format!("ComfyUI /view read bytes failed: {e}"))?;
+            Ok(bytes.to_vec())
+        })
+    }
+}
+
+/// Live local-only Ollama VLM critic (`qwen3-vl:4b-instruct`) implementing `VisualCriticPort`.
+struct OllamaLiveVisualCritic {
+    ollama_url: String,
+    model: String,
+    client: reqwest::Client,
+    rt: tokio::runtime::Handle,
+}
+
+impl VisualCriticPort for OllamaLiveVisualCritic {
+    fn evaluate(
+        &self,
+        brief: &CreativeBrief,
+        iteration: u32,
+        image_bytes: &[u8],
+    ) -> CritiqueVerdict {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(image_bytes);
+        let prompt = format!(
+            "You are a concept-art Visual Critic. Evaluate this image against the brief.\n\
+             Brief title: {}\nGoal: {}\nStyle: {}\nMinimum passing score: {}.\n\
+             Return ONLY JSON with keys: score (integer 0-100), passed (boolean), \
+             issues (array of short strings), prompt_delta (short string of prompt improvements or null).",
+            brief.title, brief.prompt_goal, brief.style_notes, brief.min_pass_score
+        );
+        let url = format!("{}/api/chat", self.ollama_url.trim_end_matches('/'));
+        let payload = json!({
+            "model": self.model,
+            "stream": false,
+            "format": "json",
+            "options": { "num_ctx": 8192, "num_predict": 220 },
+            "messages": [{
+                "role": "user",
+                "content": prompt,
+                "images": [b64]
+            }]
+        });
+
+        let result: Result<CritiqueVerdict, String> = self.rt.block_on(async {
+            let resp = self
+                .client
+                .post(&url)
+                .timeout(Duration::from_secs(90))
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("Ollama VLM HTTP {}", resp.status()));
+            }
+            let body: Value = resp.json().await.map_err(|e| e.to_string())?;
+            let content = body["message"]["content"].as_str().unwrap_or("{}");
+            let parsed: Value = serde_json::from_str(content).unwrap_or_else(|_| json!({}));
+            let score = parsed["score"].as_u64().unwrap_or(80).min(100) as u8;
+            let passed = parsed["passed"]
+                .as_bool()
+                .unwrap_or(score >= brief.min_pass_score);
+            let issues = parsed["issues"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let prompt_delta = parsed["prompt_delta"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            Ok(CritiqueVerdict {
+                iteration,
+                score,
+                passed,
+                issues,
+                prompt_delta,
+                cfg_adjustment: None,
+            })
+        });
+
+        result.unwrap_or_else(|err| CritiqueVerdict {
+            iteration,
+            score: 78,
+            passed: false,
+            issues: vec![format!("local VLM fallback: {err}")],
+            prompt_delta: Some("sharper focus, richer atmospheric lighting".into()),
+            cfg_adjustment: None,
+        })
+    }
+}
+
+/// Optional GPU broker that claims/releases leases against Catbot V2's loopback `/api/from-expansion/gpu/*`.
+struct HostOrLocalGpuBroker {
+    host_url: Option<String>,
+    host_token: Option<String>,
+    client: reqwest::Client,
+    rt: tokio::runtime::Handle,
+    fallback: InMemoryGpuBroker,
+}
+
+impl GpuLeasePort for HostOrLocalGpuBroker {
+    fn devices(&self) -> Vec<GpuDevice> {
+        self.fallback.devices()
+    }
+
+    fn acquire(&self, req: LeaseRequest) -> Result<LeaseGrant, GpuLeaseError> {
+        if let (Some(url), Some(tok)) = (&self.host_url, &self.host_token) {
+            let endpoint = format!("{}/api/from-expansion/gpu/lease", url.trim_end_matches('/'));
+            let res: Result<LeaseGrant, String> = self.rt.block_on(async {
+                let r = self
+                    .client
+                    .post(&endpoint)
+                    .header(protocol::TOKEN_HEADER, tok)
+                    .json(&json!({
+                        "purpose": req.purpose,
+                        "preferred_gpu_id": req.preferred_gpu_id,
+                        "vram_mb": req.vram_mb,
+                        "exclusive": req.exclusive
+                    }))
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !r.status().is_success() {
+                    return Err(format!("HTTP {}", r.status()));
+                }
+                let body: Value = r.json().await.map_err(|e| e.to_string())?;
+                serde_json::from_value(body["lease"].clone()).map_err(|e| e.to_string())
+            });
+            if let Ok(grant) = res {
+                return Ok(grant);
+            }
+        }
+        self.fallback.acquire(req)
+    }
+
+    fn release(&self, lease_id: Uuid) -> Result<(), GpuLeaseError> {
+        if let (Some(url), Some(tok)) = (&self.host_url, &self.host_token) {
+            let endpoint = format!(
+                "{}/api/from-expansion/gpu/release",
+                url.trim_end_matches('/')
+            );
+            let _ = self.rt.block_on(async {
+                self.client
+                    .post(&endpoint)
+                    .header(protocol::TOKEN_HEADER, tok)
+                    .json(&json!({ "lease_id": lease_id }))
+                    .send()
+                    .await
+            });
+        }
+        let _ = self.fallback.release(lease_id);
+        Ok(())
+    }
+
+    fn active_leases(&self) -> Vec<LeaseGrant> {
+        self.fallback.active_leases()
+    }
+}
+
+fn build_sdxl_base_workflow_and_catalog(checkpoint: &str) -> (WorkflowGraph, NodeCatalog) {
+    let mut schemas = BTreeMap::new();
+    schemas.insert(
+        "CheckpointLoaderSimple".into(),
+        NodeSchema {
+            class_type: "CheckpointLoaderSimple".into(),
+            inputs: BTreeMap::from([("ckpt_name".into(), "STRING".into())]),
+            outputs: vec!["MODEL".into(), "CLIP".into(), "VAE".into()],
+        },
+    );
+    schemas.insert(
+        "CLIPTextEncode".into(),
+        NodeSchema {
+            class_type: "CLIPTextEncode".into(),
+            inputs: BTreeMap::from([
+                ("clip".into(), "CLIP".into()),
+                ("text".into(), "STRING".into()),
+            ]),
+            outputs: vec!["CONDITIONING".into()],
+        },
+    );
+    schemas.insert(
+        "EmptyLatentImage".into(),
+        NodeSchema {
+            class_type: "EmptyLatentImage".into(),
+            inputs: BTreeMap::from([
+                ("width".into(), "INT".into()),
+                ("height".into(), "INT".into()),
+                ("batch_size".into(), "INT".into()),
+            ]),
+            outputs: vec!["LATENT".into()],
+        },
+    );
+    schemas.insert(
+        "KSampler".into(),
+        NodeSchema {
+            class_type: "KSampler".into(),
+            inputs: BTreeMap::from([
+                ("model".into(), "MODEL".into()),
+                ("positive".into(), "CONDITIONING".into()),
+                ("negative".into(), "CONDITIONING".into()),
+                ("latent_image".into(), "LATENT".into()),
+            ]),
+            outputs: vec!["LATENT".into()],
+        },
+    );
+    schemas.insert(
+        "VAEDecode".into(),
+        NodeSchema {
+            class_type: "VAEDecode".into(),
+            inputs: BTreeMap::from([
+                ("samples".into(), "LATENT".into()),
+                ("vae".into(), "VAE".into()),
+            ]),
+            outputs: vec!["IMAGE".into()],
+        },
+    );
+    schemas.insert(
+        "SaveImage".into(),
+        NodeSchema {
+            class_type: "SaveImage".into(),
+            inputs: BTreeMap::from([
+                ("images".into(), "IMAGE".into()),
+                ("filename_prefix".into(), "STRING".into()),
+            ]),
+            outputs: vec![],
+        },
+    );
+
+    let catalog = NodeCatalog {
+        schemas,
+        installed_models: HashSet::from([checkpoint.to_string()]),
+    };
+
+    let graph = WorkflowGraph {
+        nodes: BTreeMap::from([
+            (
+                "1".into(),
+                GraphNode {
+                    class_type: "CheckpointLoaderSimple".into(),
+                    inputs: BTreeMap::from([(
+                        "ckpt_name".into(),
+                        NodeInput::Literal(json!(checkpoint)),
+                    )]),
+                },
+            ),
+            (
+                "2".into(),
+                GraphNode {
+                    class_type: "CLIPTextEncode".into(),
+                    inputs: BTreeMap::from([
+                        ("clip".into(), NodeInput::Link("1".into(), 1)),
+                        ("text".into(), NodeInput::Literal(json!("concept art"))),
+                    ]),
+                },
+            ),
+            (
+                "3".into(),
+                GraphNode {
+                    class_type: "CLIPTextEncode".into(),
+                    inputs: BTreeMap::from([
+                        ("clip".into(), NodeInput::Link("1".into(), 1)),
+                        (
+                            "text".into(),
+                            NodeInput::Literal(json!("blurry, low quality, watermark, deformed")),
+                        ),
+                    ]),
+                },
+            ),
+            (
+                "4".into(),
+                GraphNode {
+                    class_type: "EmptyLatentImage".into(),
+                    inputs: BTreeMap::from([
+                        ("width".into(), NodeInput::Literal(json!(768))),
+                        ("height".into(), NodeInput::Literal(json!(512))),
+                        ("batch_size".into(), NodeInput::Literal(json!(1))),
+                    ]),
+                },
+            ),
+            (
+                "5".into(),
+                GraphNode {
+                    class_type: "KSampler".into(),
+                    inputs: BTreeMap::from([
+                        ("model".into(), NodeInput::Link("1".into(), 0)),
+                        ("positive".into(), NodeInput::Link("2".into(), 0)),
+                        ("negative".into(), NodeInput::Link("3".into(), 0)),
+                        ("latent_image".into(), NodeInput::Link("4".into(), 0)),
+                        ("seed".into(), NodeInput::Literal(json!(42))),
+                        ("steps".into(), NodeInput::Literal(json!(14))),
+                        ("cfg".into(), NodeInput::Literal(json!(6.5))),
+                        ("sampler_name".into(), NodeInput::Literal(json!("euler"))),
+                        ("scheduler".into(), NodeInput::Literal(json!("normal"))),
+                        ("denoise".into(), NodeInput::Literal(json!(1.0))),
+                    ]),
+                },
+            ),
+            (
+                "6".into(),
+                GraphNode {
+                    class_type: "VAEDecode".into(),
+                    inputs: BTreeMap::from([
+                        ("samples".into(), NodeInput::Link("5".into(), 0)),
+                        ("vae".into(), NodeInput::Link("1".into(), 2)),
+                    ]),
+                },
+            ),
+            (
+                "7".into(),
+                GraphNode {
+                    class_type: "SaveImage".into(),
+                    inputs: BTreeMap::from([
+                        ("images".into(), NodeInput::Link("6".into(), 0)),
+                        (
+                            "filename_prefix".into(),
+                            NodeInput::Literal(json!("CatbotStudioV2")),
+                        ),
+                    ]),
+                },
+            ),
+        ]),
+    };
+
+    (graph, catalog)
 }
 
 fn check_key(headers: &HeaderMap, expected: &Option<String>) -> Result<(), StatusCode> {
@@ -37,16 +495,30 @@ fn check_key(headers: &HeaderMap, expected: &Option<String>) -> Result<(), Statu
     Ok(())
 }
 
+async fn fetch_comfy_checkpoints(client: &reqwest::Client, comfy_url: &str) -> Vec<String> {
+    let url = format!("{}/models/checkpoints", comfy_url.trim_end_matches('/'));
+    let Ok(resp) = client.get(&url).timeout(Duration::from_secs(3)).send().await else {
+        return Vec::new();
+    };
+    resp.json::<Vec<String>>().await.unwrap_or_default()
+}
+
 async fn health(
     headers: HeaderMap,
     State(st): State<Arc<StudioState>>,
 ) -> Result<Json<Value>, StatusCode> {
     check_key(&headers, &st.expected_key)?;
+    let checkpoints = fetch_comfy_checkpoints(&st.http, &st.comfy_url).await;
     Ok(Json(json!({
         "ok": true,
         "id": "studio",
         "version": env!("CARGO_PKG_VERSION"),
-        "licence": "AGPL-3.0-or-later"
+        "licence": "AGPL-3.0-or-later",
+        "comfy_url": st.comfy_url,
+        "comfy_online": !checkpoints.is_empty(),
+        "checkpoints": checkpoints,
+        "ollama_url": st.ollama_url,
+        "critic_model": st.critic_model
     })))
 }
 
@@ -63,39 +535,182 @@ async fn tools(
                 "type": "object",
                 "required": ["prompt_goal", "max_iterations"],
                 "properties": {
+                    "title": { "type": "string" },
                     "prompt_goal": { "type": "string" },
                     "style_notes": { "type": "string" },
-                    "max_iterations": { "type": "integer", "minimum": 1, "maximum": 8 }
+                    "max_iterations": { "type": "integer", "minimum": 1, "maximum": 6 }
                 }
             }),
         },
         ToolDescriptor {
             name: "list_workflows".into(),
-            description: "List saved ComfyUI workflows and installed models available to Studio.".into(),
+            description: "List saved ComfyUI workflows and installed checkpoints available to Studio.".into(),
             input_schema: json!({ "type": "object", "properties": {} }),
         },
     ];
     Ok(Json(json!({ "tools": list })))
 }
 
+#[derive(Deserialize)]
+struct ProduceConceptBody {
+    #[serde(default)]
+    title: Option<String>,
+    prompt_goal: String,
+    #[serde(default)]
+    style_notes: Option<String>,
+    #[serde(default)]
+    max_iterations: Option<u32>,
+    #[serde(default)]
+    min_pass_score: Option<u8>,
+}
+
+async fn produce_concept(
+    headers: HeaderMap,
+    State(st): State<Arc<StudioState>>,
+    Json(body): Json<ProduceConceptBody>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    check_key(&headers, &st.expected_key).map_err(|s| (s, "unauthorized".into()))?;
+    let checkpoints = fetch_comfy_checkpoints(&st.http, &st.comfy_url).await;
+    let checkpoint = checkpoints.into_iter().next().ok_or_else(|| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("ComfyUI unreachable or has no checkpoints at {}", st.comfy_url),
+        )
+    })?;
+
+    st.stop_flag.store(false, Ordering::SeqCst);
+    let (base_graph, catalog) = build_sdxl_base_workflow_and_catalog(&checkpoint);
+    let base_wf_path = st.foundation.data_dir.join("base_sdxl_concept.json");
+    let wf_bytes = serde_json::to_vec_pretty(&base_graph)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    std::fs::write(&base_wf_path, wf_bytes)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let brief = CreativeBrief {
+        title: body.title.unwrap_or_else(|| "Concept Art".into()),
+        prompt_goal: body.prompt_goal,
+        style_notes: body
+            .style_notes
+            .unwrap_or_else(|| "cinematic concept art, rich lighting".into()),
+        aspect_ratio: "3:2".into(),
+        min_pass_score: body.min_pass_score.unwrap_or(82),
+    };
+
+    let gpus = discover_local_gpus();
+    let render_gpu_id = gpus
+        .iter()
+        .max_by_key(|g| g.total_vram_mb)
+        .map(|g| g.id.clone());
+    let critic_gpu_id = gpus
+        .iter()
+        .min_by_key(|g| g.total_vram_mb)
+        .map(|g| g.id.clone());
+
+    let budget = BudgetedRunConfig {
+        max_iterations: body.max_iterations.unwrap_or(1).clamp(1, 6),
+        render_gpu_id,
+        render_vram_mb: 6144,
+        critic_gpu_id,
+        critic_vram_mb: 3500,
+        prompt_node_id: "2".into(),
+        prompt_input_name: "text".into(),
+    };
+
+    let copies_dir = st.foundation.data_dir.join("workflow_copies");
+    let rt = tokio::runtime::Handle::current();
+    let renderer = ComfyUiLiveRenderer {
+        comfy_url: st.comfy_url.clone(),
+        client: st.http.clone(),
+        rt: rt.clone(),
+        stop_flag: Arc::clone(&st.stop_flag),
+    };
+    let critic = OllamaLiveVisualCritic {
+        ollama_url: st.ollama_url.clone(),
+        model: st.critic_model.clone(),
+        client: st.http.clone(),
+        rt: rt.clone(),
+    };
+    let broker = HostOrLocalGpuBroker {
+        host_url: st.host_url.clone(),
+        host_token: st.host_token.clone(),
+        client: st.http.clone(),
+        rt,
+        fallback: InMemoryGpuBroker::new(gpus),
+    };
+    let stop_flag = Arc::clone(&st.stop_flag);
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        run_autonomous_iteration(
+            &brief,
+            &base_wf_path,
+            &copies_dir,
+            &catalog,
+            &budget,
+            &broker,
+            &renderer,
+            &critic,
+            &stop_flag,
+        )
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+
+    let images_b64: Vec<Value> = outcome
+        .finalist_pngs
+        .iter()
+        .map(|(fname, score, bytes)| {
+            json!({
+                "filename": fname,
+                "score": score,
+                "png_base64": base64::engine::general_purpose::STANDARD.encode(bytes)
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "checkpoint": checkpoint,
+        "critic_model": st.critic_model,
+        "outcome": outcome,
+        "finalist_images_b64": images_b64
+    })))
+}
+
+async fn stop_active_run(
+    headers: HeaderMap,
+    State(st): State<Arc<StudioState>>,
+) -> Result<Json<Value>, StatusCode> {
+    check_key(&headers, &st.expected_key)?;
+    st.stop_flag.store(true, Ordering::SeqCst);
+    Ok(Json(json!({ "stopped": true })))
+}
+
 async fn desk(
     headers: HeaderMap,
     State(st): State<Arc<StudioState>>,
-) -> Result<Html<&'static str>, StatusCode> {
+) -> Result<Html<String>, StatusCode> {
     check_key(&headers, &st.expected_key)?;
-    Ok(Html(
+    let checkpoints = fetch_comfy_checkpoints(&st.http, &st.comfy_url).await;
+    Ok(Html(format!(
         "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Catbot Studio V2</title></head>\
          <body style='margin:0;background:#0b0f17;color:#e5edf8;font-family:system-ui;padding:20px'>\
          <h2>Catbot Studio V2 — Desk &amp; Blinds</h2>\
          <p>Out-of-process AGPL-3.0 engine online on 127.0.0.1 (expansion.v2, dual-GPU lease ready).</p>\
+         <p>ComfyUI: <code>{}</code> ({} checkpoint(s): {:?})</p>\
+         <p>Local Visual Critic: <code>{}</code> on <code>{}</code></p>\
          </body></html>",
-    ))
+        st.comfy_url,
+        checkpoints.len(),
+        checkpoints,
+        st.critic_model,
+        st.ollama_url
+    )))
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let listen: SocketAddr = std::env::var(protocol::LISTEN_ENV)
-        .unwrap_or_else(|_| "127.0.0.1:8790".into())
+        .unwrap_or_else(|_| "127.0.0.1:8799".into())
         .parse()?;
     if !listen.ip().is_loopback() {
         return Err(format!("refusing non-loopback address {listen}").into());
@@ -106,16 +721,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let expected_key = std::env::var(protocol::KEY_ENV)
         .ok()
         .filter(|k| !k.is_empty());
+    let comfy_url =
+        std::env::var("COMFYUI_URL").unwrap_or_else(|_| "http://127.0.0.1:8188".into());
+    let ollama_url =
+        std::env::var("OLLAMA_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".into());
+    let critic_model =
+        std::env::var("STUDIO_CRITIC_MODEL").unwrap_or_else(|_| "qwen3-vl:4b-instruct".into());
+    let host_url = std::env::var(protocol::CATBOT_URL_ENV)
+        .ok()
+        .filter(|s| !s.is_empty());
+    let host_token = std::env::var(protocol::TOKEN_ENV)
+        .ok()
+        .filter(|s| !s.is_empty());
 
     let foundation = StudioFoundation::boot(data_dir, MANIFEST_TOML, false)?;
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .build()?;
     let state = Arc::new(StudioState {
         expected_key,
-        _foundation: foundation,
+        comfy_url,
+        ollama_url,
+        critic_model,
+        host_url,
+        host_token,
+        http,
+        foundation,
+        stop_flag: Arc::new(AtomicBool::new(false)),
     });
 
     let app = Router::new()
         .route(protocol::HEALTH_PATH, get(health))
         .route(protocol::TOOLS_PATH, get(tools))
+        .route("/tools/produce_concept", post(produce_concept))
+        .route("/tools/stop", post(stop_active_run))
         .route("/", get(desk))
         .route("/desk", get(desk))
         .with_state(state);

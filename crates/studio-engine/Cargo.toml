@@ -1,13 +1,21 @@
 [package]
 name = "studio-engine"
-description = "Out-of-process Catbot Studio V2 loopback engine (AGPL-3.0) answering /health, /tools, and /desk with x-catbot-expansion-key auth."
+description = "Out-of-process Catbot Studio V2 loopback engine (AGPL-3.0) wired to live ComfyUI, local Ollama Qwen-VL critic, and Catbot V2 expansion.v2."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 axum = { workspace = true }
+base64 = { workspace = true }
 catbot-connector-sdk = { workspace = true }
+comfy-graph = { workspace = true }
+gpu-lease = { workspace = true }
+iteration-loop = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 studio-foundation = { workspace = true }
 tokio = { workspace = true }
+uuid = { workspace = true }
+visual-critic = { workspace = true }
