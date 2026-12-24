@@ -1305,6 +1305,7 @@ dependencies = [
  "serde",
  "serde_json",
  "studio-foundation",
+ "tempfile",
  "tokio",
  "uuid",
  "visual-critic",

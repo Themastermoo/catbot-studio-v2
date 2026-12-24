@@ -5,7 +5,7 @@
 //! (`qwen3-vl:4b-instruct` on `127.0.0.1:11434`), and runs the dual-GPU autonomous concept-art loop.
 
 use std::collections::{BTreeMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,9 +13,10 @@ use std::time::{Duration, Instant};
 
 use axum::{
     Json, Router,
-    extract::State,
-    http::{HeaderMap, StatusCode},
-    response::Html,
+    extract::{Request, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
 use base64::Engine as _;
@@ -35,7 +36,7 @@ use visual_critic::{CreativeBrief, CritiqueVerdict, VisualCriticPort};
 const MANIFEST_TOML: &str = include_str!("../../../expansion.toml");
 
 struct StudioState {
-    expected_key: Option<String>,
+    expected_key: String,
     comfy_url: String,
     ollama_url: String,
     critic_model: String,
@@ -483,16 +484,84 @@ fn build_sdxl_base_workflow_and_catalog(checkpoint: &str) -> (WorkflowGraph, Nod
     (graph, catalog)
 }
 
-fn check_key(headers: &HeaderMap, expected: &Option<String>) -> Result<(), StatusCode> {
-    if let Some(key) = expected {
-        let got = headers
-            .get(protocol::KEY_HEADER)
-            .and_then(|v| v.to_str().ok());
-        if got != Some(key.as_str()) {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
+fn check_key(headers: &HeaderMap, expected: &str) -> Result<(), StatusCode> {
+    let got = headers
+        .get(protocol::KEY_HEADER)
+        .and_then(|v| v.to_str().ok());
+    if got != Some(expected) {
+        return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(())
+}
+
+fn bare_host(authority: &str) -> String {
+    let trimmed = authority.trim().trim_end_matches('/').to_ascii_lowercase();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or_default().to_string()
+    } else {
+        trimmed
+            .rsplit_once(':')
+            .map(|(h, _)| h.to_string())
+            .unwrap_or(trimmed)
+    }
+}
+
+async fn studio_home_door_guard(req: Request, next: Next) -> Response {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| req.uri().authority().map(|a| a.to_string()));
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    if let Some(ref h) = host {
+        let name = bare_host(h);
+        let is_loopback = name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        if name.is_empty() || (name != "localhost" && !is_loopback) {
+            eprintln!("studio-engine: refused {} {}: disallowed Host '{h}'", req.method(), req.uri().path());
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Catbot Studio V2 answers only local loopback requests." })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(ref o) = origin {
+        let valid = o
+            .split_once("://")
+            .is_some_and(|(scheme, from)| {
+                (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                    && host
+                        .as_deref()
+                        .is_some_and(|h| from.trim().trim_end_matches('/').eq_ignore_ascii_case(h.trim()))
+            });
+        if !valid {
+            eprintln!("studio-engine: refused {} {}: disallowed Origin '{o}'", req.method(), req.uri().path());
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Catbot Studio V2 answers only same-origin local requests." })),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
+
+fn build_studio_router(state: Arc<StudioState>) -> Router {
+    Router::new()
+        .route(protocol::HEALTH_PATH, get(health))
+        .route(protocol::TOOLS_PATH, get(tools))
+        .route("/tools/produce_concept", post(produce_concept))
+        .route("/tools/stop", post(stop_active_run))
+        .route("/", get(desk))
+        .route("/desk", get(desk))
+        .with_state(state)
+        .layer(middleware::from_fn(studio_home_door_guard))
 }
 
 async fn fetch_comfy_checkpoints(client: &reqwest::Client, comfy_url: &str) -> Vec<String> {
@@ -720,7 +789,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .unwrap_or_else(|_| PathBuf::from(".studio-v2-data"));
     let expected_key = std::env::var(protocol::KEY_ENV)
         .ok()
-        .filter(|k| !k.is_empty());
+        .filter(|k| !k.trim().is_empty())
+        .unwrap_or_else(|| format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()));
     let comfy_url =
         std::env::var("COMFYUI_URL").unwrap_or_else(|_| "http://127.0.0.1:8188".into());
     let ollama_url =
@@ -750,17 +820,80 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         stop_flag: Arc::new(AtomicBool::new(false)),
     });
 
-    let app = Router::new()
-        .route(protocol::HEALTH_PATH, get(health))
-        .route(protocol::TOOLS_PATH, get(tools))
-        .route("/tools/produce_concept", post(produce_concept))
-        .route("/tools/stop", post(stop_active_run))
-        .route("/", get(desk))
-        .route("/desk", get(desk))
-        .with_state(state);
+    let app = build_studio_router(state);
 
     let listener = tokio::net::TcpListener::bind(listen).await?;
     println!("Catbot Studio V2 listening on http://{listen}");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn raw_http(addr: SocketAddr, req_text: &str) -> String {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(req_text.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut buf = String::new();
+        stream.read_to_string(&mut buf).await.unwrap();
+        buf
+    }
+
+    #[tokio::test]
+    async fn studio_requires_key_and_blocks_dns_rebinding_and_cross_origin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let foundation = StudioFoundation::boot(tmp.path().to_path_buf(), MANIFEST_TOML, true).unwrap();
+        let state = Arc::new(StudioState {
+            expected_key: "secret-studio-key-123".into(),
+            comfy_url: "http://127.0.0.1:1".into(),
+            ollama_url: "http://127.0.0.1:1".into(),
+            critic_model: "qwen3-vl:4b-instruct".into(),
+            host_url: None,
+            host_token: None,
+            http: reqwest::Client::new(),
+            foundation,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_studio_router(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Missing key -> 401
+        let no_key = raw_http(
+            addr,
+            &format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(no_key.starts_with("HTTP/1.1 401"), "got: {no_key}");
+
+        // DNS rebinding Host -> 403 (even with key!)
+        let rebind = raw_http(
+            addr,
+            "GET /health HTTP/1.1\r\nHost: evil.example:8799\r\nx-catbot-expansion-key: secret-studio-key-123\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(rebind.starts_with("HTTP/1.1 403"), "got: {rebind}");
+
+        // Cross-port Origin -> 403
+        let cross_port = raw_http(
+            addr,
+            &format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://127.0.0.1:3000\r\nx-catbot-expansion-key: secret-studio-key-123\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(cross_port.starts_with("HTTP/1.1 403"), "got: {cross_port}");
+
+        // Valid key + loopback Host -> 200
+        let ok = raw_http(
+            addr,
+            &format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nx-catbot-expansion-key: secret-studio-key-123\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(ok.starts_with("HTTP/1.1 200"), "got: {ok}");
+    }
 }

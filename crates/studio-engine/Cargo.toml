@@ -19,3 +19,6 @@ studio-foundation = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true }
 visual-critic = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
