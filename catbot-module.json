@@ -1,0 +1,12 @@
+{
+  "id": "studio",
+  "name": "Catbot Studio V2",
+  "icon": "🎨",
+  "description": "Out-of-process ComfyUI + Local VLM creative suite (AGPL-3.0).",
+  "endpoint": "http://127.0.0.1:8799",
+  "ui_path": "desk",
+  "command": "target/release/studio-engine",
+  "args": [],
+  "build_command": "cargo build --release --offline -p studio-engine",
+  "auto_start": true
+}
