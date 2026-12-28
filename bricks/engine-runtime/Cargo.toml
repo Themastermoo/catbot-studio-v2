@@ -7,4 +7,5 @@ description = "Dual-GPU ComfyUI & VoiceStudio discovery, per-card launcher, idle
 
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true

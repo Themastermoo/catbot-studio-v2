@@ -7,3 +7,4 @@ description = "Modular Sound Studio & bar-aligned Rap Battle audio pipeline for 
 
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true

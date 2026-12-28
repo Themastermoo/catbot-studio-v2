@@ -4,6 +4,8 @@
 //! `x-catbot-expansion-key`, wires live ComfyUI (`127.0.0.1:8188`) + live local Ollama VLM
 //! (`qwen3-vl:4b-instruct` on `127.0.0.1:11434`), and runs the dual-GPU autonomous concept-art loop.
 
+mod routes;
+
 use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -35,17 +37,18 @@ use visual_critic::{CreativeBrief, CritiqueVerdict, VisualCriticPort};
 
 const MANIFEST_TOML: &str = include_str!("../../../expansion.toml");
 
-struct StudioState {
-    expected_key: String,
-    comfy_url: String,
-    ollama_url: String,
-    critic_model: String,
-    host_url: Option<String>,
-    host_token: Option<String>,
-    http: reqwest::Client,
-    foundation: StudioFoundation,
-    stop_flag: Arc<AtomicBool>,
-    shutdown: Arc<tokio::sync::Notify>,
+pub(crate) struct StudioState {
+    pub(crate) expected_key: String,
+    pub(crate) comfy_url: String,
+    pub(crate) ollama_url: String,
+    pub(crate) critic_model: String,
+    pub(crate) host_url: Option<String>,
+    pub(crate) host_token: Option<String>,
+    pub(crate) http: reqwest::Client,
+    pub(crate) foundation: StudioFoundation,
+    pub(crate) supervisor: Arc<engine_runtime::RuntimeSupervisor>,
+    pub(crate) stop_flag: Arc<AtomicBool>,
+    pub(crate) shutdown: Arc<tokio::sync::Notify>,
 }
 
 /// Live ComfyUI HTTP adapter implementing `RenderEnginePort`.
@@ -485,7 +488,7 @@ fn build_sdxl_base_workflow_and_catalog(checkpoint: &str) -> (WorkflowGraph, Nod
     (graph, catalog)
 }
 
-fn check_key(headers: &HeaderMap, expected: &str) -> Result<(), StatusCode> {
+pub(crate) fn check_key(headers: &HeaderMap, expected: &str) -> Result<(), StatusCode> {
     let got = headers
         .get(protocol::KEY_HEADER)
         .and_then(|v| v.to_str().ok());
@@ -553,7 +556,7 @@ async fn studio_home_door_guard(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-fn default_comfy_roots() -> Vec<PathBuf> {
+pub(crate) fn default_comfy_roots() -> Vec<PathBuf> {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return Vec::new();
     };
@@ -561,49 +564,18 @@ fn default_comfy_roots() -> Vec<PathBuf> {
 }
 
 fn build_studio_router(state: Arc<StudioState>) -> Router {
-    Router::new()
+    let base = Router::new()
         .route(protocol::HEALTH_PATH, get(health))
         .route(protocol::TOOLS_PATH, get(tools))
-        .route("/api/runtime", get(runtime_info))
-        .route("/api/models", get(local_models_info))
         .route("/api/ideas", get(producer_ideas))
         .route("/api/shutdown", post(trigger_shutdown))
         .route("/tools/produce_concept", post(produce_concept))
         .route("/tools/stop", post(stop_active_run))
         .route("/", get(desk))
-        .route("/desk", get(desk))
+        .route("/desk", get(desk));
+    routes::attach(base)
         .with_state(state)
         .layer(middleware::from_fn(studio_home_door_guard))
-}
-
-async fn runtime_info(
-    headers: HeaderMap,
-    State(st): State<Arc<StudioState>>,
-) -> Result<Json<Value>, StatusCode> {
-    check_key(&headers, &st.expected_key)?;
-    let installs = engine_runtime::discover_comfy_installs(&default_comfy_roots());
-    Ok(Json(json!({
-        "contract": engine_runtime::CONTRACT,
-        "active_comfy_url": st.comfy_url,
-        "installs": installs,
-    })))
-}
-
-async fn local_models_info(
-    headers: HeaderMap,
-    State(st): State<Arc<StudioState>>,
-) -> Result<Json<Value>, StatusCode> {
-    check_key(&headers, &st.expected_key)?;
-    let installs = engine_runtime::discover_comfy_installs(&default_comfy_roots());
-    let mut files = Vec::new();
-    for inst in &installs {
-        files.extend(model_vault::scan_comfy_models(&inst.root_dir));
-    }
-    Ok(Json(json!({
-        "contract": model_vault::CONTRACT,
-        "count": files.len(),
-        "models": files,
-    })))
 }
 
 async fn producer_ideas(
@@ -634,7 +606,7 @@ async fn trigger_shutdown(
     Ok(Json(json!({ "ok": true, "shutting_down": true })))
 }
 
-async fn fetch_comfy_checkpoints(client: &reqwest::Client, comfy_url: &str) -> Vec<String> {
+pub(crate) async fn fetch_comfy_checkpoints(client: &reqwest::Client, comfy_url: &str) -> Vec<String> {
     let url = format!("{}/models/checkpoints", comfy_url.trim_end_matches('/'));
     let Ok(resp) = client.get(&url).timeout(Duration::from_secs(3)).send().await else {
         return Vec::new();
@@ -824,21 +796,161 @@ async fn stop_active_run(
     Ok(Json(json!({ "stopped": true })))
 }
 
+pub(crate) async fn run_desk_render(
+    st: &Arc<StudioState>,
+    req: routes::DeskMakeReq,
+) -> Result<routes::SavedRender, String> {
+    st.stop_flag.store(false, Ordering::SeqCst);
+    let installs = engine_runtime::discover_comfy_installs(&default_comfy_roots());
+    let routing = engine_runtime::JobRouting::load(&st.foundation.data_dir);
+    let target_url = engine_runtime::resolve_comfy_url_for_job(
+        &installs,
+        &routing,
+        if req.job_kind.is_empty() { "image" } else { &req.job_kind },
+        &st.comfy_url,
+    );
+    let checkpoints = fetch_comfy_checkpoints(&st.http, &target_url).await;
+    let checkpoint = req
+        .checkpoint
+        .filter(|c| !c.trim().is_empty())
+        .or_else(|| checkpoints.into_iter().next())
+        .unwrap_or_else(|| "sd_xl_base_1.0.safetensors".into());
+
+    let (mut graph, catalog) = build_sdxl_base_workflow_and_catalog(&checkpoint);
+    if !req.negative_prompt.trim().is_empty()
+        && let Some(neg) = graph.nodes.get_mut("3")
+    {
+        neg.inputs
+            .insert("text".into(), NodeInput::Literal(json!(req.negative_prompt)));
+    }
+    if let Some(lat) = graph.nodes.get_mut("4") {
+        lat.inputs
+            .insert("width".into(), NodeInput::Literal(json!(req.width)));
+        lat.inputs
+            .insert("height".into(), NodeInput::Literal(json!(req.height)));
+    }
+    if let Some(samp) = graph.nodes.get_mut("5") {
+        samp.inputs
+            .insert("steps".into(), NodeInput::Literal(json!(req.steps.clamp(4, 60))));
+        samp.inputs
+            .insert("cfg".into(), NodeInput::Literal(json!(req.cfg.clamp(1.0, 15.0))));
+        if let Some(seed) = req.seed {
+            samp.inputs
+                .insert("seed".into(), NodeInput::Literal(json!(seed)));
+        }
+    }
+
+    let base_wf_path = st.foundation.data_dir.join("desk_active_sdxl.json");
+    let wf_bytes = serde_json::to_vec_pretty(&graph).map_err(|e| e.to_string())?;
+    std::fs::write(&base_wf_path, wf_bytes).map_err(|e| e.to_string())?;
+
+    let brief = CreativeBrief {
+        title: req.title.clone(),
+        prompt_goal: req.prompt.clone(),
+        style_notes: String::new(),
+        aspect_ratio: format!("{}:{}", req.width, req.height),
+        min_pass_score: 78,
+    };
+    let gpus = discover_local_gpus();
+    let render_gpu_id = gpus
+        .iter()
+        .max_by_key(|g| g.total_vram_mb)
+        .map(|g| g.id.clone());
+    let critic_gpu_id = gpus
+        .iter()
+        .min_by_key(|g| g.total_vram_mb)
+        .map(|g| g.id.clone());
+
+    let budget = BudgetedRunConfig {
+        max_iterations: req.max_iterations.clamp(1, 5),
+        render_gpu_id,
+        render_vram_mb: 6_144,
+        critic_gpu_id,
+        critic_vram_mb: 3_500,
+        prompt_node_id: "2".into(),
+        prompt_input_name: "text".into(),
+    };
+    let copies_dir = st.foundation.data_dir.join("workflow-copies");
+    let rt = tokio::runtime::Handle::current();
+    let renderer = ComfyUiLiveRenderer {
+        comfy_url: target_url,
+        client: st.http.clone(),
+        rt: rt.clone(),
+        stop_flag: Arc::clone(&st.stop_flag),
+    };
+    let critic = OllamaLiveVisualCritic {
+        ollama_url: st.ollama_url.clone(),
+        model: st.critic_model.clone(),
+        client: st.http.clone(),
+        rt: rt.clone(),
+    };
+    let broker = HostOrLocalGpuBroker {
+        host_url: st.host_url.clone(),
+        host_token: st.host_token.clone(),
+        client: st.http.clone(),
+        rt,
+        fallback: InMemoryGpuBroker::new(gpus),
+    };
+    let stop_flag = Arc::clone(&st.stop_flag);
+    let outcome = tokio::task::spawn_blocking(move || {
+        run_autonomous_iteration(
+            &brief,
+            &base_wf_path,
+            &copies_dir,
+            &catalog,
+            &budget,
+            &broker,
+            &renderer,
+            &critic,
+            &stop_flag,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+
+    let (_, score, bytes) = outcome
+        .finalist_pngs
+        .first()
+        .ok_or_else(|| "Render produced no image.".to_string())?;
+    let rdir = st.foundation.data_dir.join("renders");
+    std::fs::create_dir_all(&rdir).map_err(|e| e.to_string())?;
+    let rid = Uuid::new_v4().simple().to_string();
+    let file_name = format!("studio-{}.png", &rid[..12]);
+    std::fs::write(rdir.join(&file_name), bytes).map_err(|e| e.to_string())?;
+
+    let saved = routes::SavedRender {
+        id: rid,
+        file_name,
+        title: req.title,
+        prompt: req.prompt,
+        checkpoint,
+        width: req.width,
+        height: req.height,
+        score: Some(f32::from(*score) / 100.0),
+        passed: outcome.passed,
+        summary: format!(
+            "{} iteration(s) · best critic score {}/100",
+            outcome.iterations_run, outcome.best_score
+        ),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    let mut index = routes::load_renders_index(&st.foundation.data_dir);
+    index.insert(0, saved.clone());
+    index.truncate(60);
+    routes::save_renders_index(&st.foundation.data_dir, &index);
+    Ok(saved)
+}
+
 async fn desk(
     headers: HeaderMap,
     State(st): State<Arc<StudioState>>,
 ) -> Result<Html<String>, StatusCode> {
     check_key(&headers, &st.expected_key)?;
-    let checkpoints = fetch_comfy_checkpoints(&st.http, &st.comfy_url).await;
-    let installs = engine_runtime::discover_comfy_installs(&default_comfy_roots());
-    let ckpt_json = serde_json::to_string(&checkpoints).unwrap_or_else(|_| "[]".into());
-    let inst_json = serde_json::to_string(&installs).unwrap_or_else(|_| "[]".into());
     Ok(Html(studio_ui::render_desk_html(
         &st.comfy_url,
         &st.critic_model,
         &st.ollama_url,
-        &ckpt_json,
-        &inst_json,
     )))
 }
 
@@ -875,6 +987,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .connect_timeout(Duration::from_secs(5))
         .build()?;
     let shutdown = Arc::new(tokio::sync::Notify::new());
+    let supervisor = Arc::new(engine_runtime::RuntimeSupervisor::new());
     let state = Arc::new(StudioState {
         expected_key,
         comfy_url,
@@ -884,11 +997,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         host_token,
         http,
         foundation,
+        supervisor,
         stop_flag: Arc::new(AtomicBool::new(false)),
         shutdown: shutdown.clone(),
     });
 
-    let app = build_studio_router(state);
+    let app = build_studio_router(state.clone());
+
+    // Periodically stop Studio-launched ComfyUI processes after idle_stop_minutes (REQ-001).
+    let idle_sup = Arc::clone(&state.supervisor);
+    let idle_dir = state.foundation.data_dir.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            tick.tick().await;
+            let routing = engine_runtime::JobRouting::load(&idle_dir);
+            let _ = idle_sup.stop_idle(routing.idle_stop_minutes);
+        }
+    });
 
     let listener = tokio::net::TcpListener::bind(listen).await?;
     println!("Catbot Studio V2 listening on http://{listen}");
@@ -927,12 +1053,25 @@ mod tests {
             host_token: None,
             http: reqwest::Client::new(),
             foundation,
+            supervisor: Arc::new(engine_runtime::RuntimeSupervisor::new()),
             stop_flag: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(tokio::sync::Notify::new()),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = build_studio_router(state);
+        let app = build_studio_router(state.clone());
+
+    // Periodically stop Studio-launched ComfyUI processes after idle_stop_minutes (REQ-001).
+    let idle_sup = Arc::clone(&state.supervisor);
+    let idle_dir = state.foundation.data_dir.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            tick.tick().await;
+            let routing = engine_runtime::JobRouting::load(&idle_dir);
+            let _ = idle_sup.stop_idle(routing.idle_stop_minutes);
+        }
+    });
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });

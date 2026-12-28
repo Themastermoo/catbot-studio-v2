@@ -10,6 +10,7 @@ audio-battle = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }
 catbot-connector-sdk = { workspace = true }
+chrono = { workspace = true }
 comfy-blinds = { workspace = true }
 comfy-graph = { workspace = true }
 engine-runtime = { workspace = true }
@@ -25,6 +26,7 @@ studio-ui = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true }
 visual-critic = { workspace = true }
+workflow-architect = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"

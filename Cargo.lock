@@ -33,6 +33,7 @@ name = "audio-battle"
 version = "0.2.0-alpha.0"
 dependencies = [
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -268,6 +269,7 @@ name = "engine-runtime"
 version = "0.2.0-alpha.0"
 dependencies = [
  "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -1353,6 +1355,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "catbot-connector-sdk",
+ "chrono",
  "comfy-blinds",
  "comfy-graph",
  "engine-runtime",
@@ -1369,6 +1372,7 @@ dependencies = [
  "tokio",
  "uuid",
  "visual-critic",
+ "workflow-architect",
 ]
 
 [[package]]

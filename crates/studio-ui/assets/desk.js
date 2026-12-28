@@ -1,36 +1,639 @@
 (() => {
-  const boot = window.__STUDIO_BOOT__ || { checkpoints: [], installs: [] };
-  const ckpts = document.getElementById("ckpts");
-  const ckptCount = document.getElementById("ckpt-count");
-  const installs = document.getElementById("installs");
-  const stage = document.getElementById("comfy-stage");
-  const frame = document.getElementById("comfy-frame");
-  const pill = document.getElementById("blinds-pill");
-  const btn = document.getElementById("btn-blinds");
-  let open = false;
-
-  ckptCount.textContent = String(boot.checkpoints.length);
-  ckpts.textContent = boot.checkpoints.length ? "" : "No checkpoints reported yet (check ComfyUI connection).";
-  for (const c of boot.checkpoints) {
-    const d = document.createElement("div");
-    d.textContent = "• " + c;
-    ckpts.appendChild(d);
-  }
-
-  installs.textContent = boot.installs.length ? "" : "No local ~/Toolbox/ComfyUI* installs detected.";
-  for (const inst of boot.installs) {
-    const d = document.createElement("div");
-    d.className = "mono";
-    d.textContent = `${inst.name} (${inst.backend.toUpperCase()} · :${inst.default_port}) — ${inst.root_dir}`;
-    installs.appendChild(d);
-  }
-
-  btn.onclick = () => {
-    open = !open;
-    stage.hidden = !open;
-    pill.textContent = open ? "BLINDS OPEN" : "BLINDS CLOSED";
-    btn.textContent = open ? "🪟 Close ComfyUI Blinds" : "🪟 Open ComfyUI Blinds";
-    if (open && !frame.src) frame.src = frame.dataset.src;
+  const base = location.pathname.replace(/\/desk\/?$/, "");
+  const api = async (path, opt = {}) => {
+    const r = await fetch(base + path, opt);
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+    return data;
   };
-  document.getElementById("btn-refresh").onclick = () => location.reload();
+  const post = (path, body) => api(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const put = (path, body) => api(path, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const $ = (id) => document.getElementById(id);
+
+  // Sync Dark / Light theme cleanly with parent Catbot V2 window.
+  function syncTheme() {
+    try {
+      const parentTheme = parent !== window ? parent.document.documentElement.getAttribute("data-theme") : null;
+      if (parentTheme) document.documentElement.setAttribute("data-theme", parentTheme);
+    } catch { /* cross-origin safe */ }
+  }
+  syncTheme();
+  try {
+    if (parent !== window) {
+      new MutationObserver(syncTheme).observe(parent.document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    }
+  } catch { /* ignore */ }
+
+  const state = {
+    room: sessionStorage.getItem("catbot_studio_v2_room") || "front",
+    blindsOpen: false,
+    runtime: null,
+    models: null,
+    workflows: [],
+    activeWorkflow: null,
+    renders: [],
+    selectedRender: 0,
+    battles: [],
+    busy: false,
+    producerNote: "Blinds closed · tell me what we're making or press Make it.",
+    aspect: [1024, 1024],
+    voiceA: "voice_studio",
+    voiceB: "comfy_workflow",
+  };
+
+  function fmtBytes(n) {
+    if (!n) return "0 B";
+    const u = ["B", "KB", "MB", "GB", "TB"];
+    let i = 0; let v = n;
+    while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+    return `${v.toFixed(v >= 10 ? 1 : 2)} ${u[i]}`;
+  }
+
+  function setStatus(msg) {
+    state.producerNote = msg;
+    const el = $("producer-strip-msg");
+    if (el) el.textContent = msg;
+  }
+
+  function setRoom(next) {
+    state.room = next;
+    try { sessionStorage.setItem("catbot_studio_v2_room", next); } catch {}
+    document.querySelectorAll(".room-tab").forEach((b) => {
+      const on = b.dataset.room === next;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", String(on));
+    });
+    const isDesk = next === "image" || next === "video";
+    $("room-front").hidden = next !== "front";
+    $("room-sound").hidden = next !== "sound";
+    $("room-workflows").hidden = next !== "workflows";
+    $("room-setup").hidden = next !== "setup";
+    $("desk-wrap").classList.toggle("away", !isDesk);
+    $("btn-blinds").hidden = !isDesk;
+    if (isDesk) {
+      ensureComfyIframe();
+      $("desk-mode-pill").textContent = next === "video" ? "VIDEO DESK" : "IMAGE DESK";
+    }
+    if (next === "workflows") drawWorkflows();
+    if (next === "setup") drawSetup();
+    if (next === "sound") drawSound();
+    if (next === "front") drawFront();
+  }
+
+  function ensureComfyIframe() {
+    const f = $("comfy-frame");
+    if (!f || f.dataset.loaded) return;
+    f.src = base + "/comfy-door/";
+    f.dataset.loaded = "1";
+  }
+
+  function setBlinds(open) {
+    state.blindsOpen = open;
+    $("desk-glass").classList.toggle("blinds-open", open);
+    $("btn-blinds").textContent = open ? "🪟 Close Blinds" : "🪟 Open Blinds";
+    $("open-hud").hidden = !open;
+    if (open) ensureComfyIframe();
+  }
+
+  async function refreshAll() {
+    const [rt, md, wf, rn, bt] = await Promise.all([
+      api("/api/runtime").catch(() => null),
+      api("/api/models").catch(() => null),
+      api("/api/workflows").catch(() => ({ workflows: [] })),
+      api("/api/renders").catch(() => ({ renders: [] })),
+      api("/api/battles").catch(() => ({ battles: [] })),
+    ]);
+    state.runtime = rt;
+    state.models = md;
+    state.workflows = wf.workflows || [];
+    state.renders = rn.renders || [];
+    state.battles = bt.battles || [];
+    if (!state.activeWorkflow && state.workflows.length) state.activeWorkflow = state.workflows[0];
+
+    const anyUp = (rt?.installs || []).some((i) => i.online);
+    const dot = $("setup-dot");
+    dot.className = `health-dot ${anyUp ? "ok" : "warn"}`;
+    $("top-status-pill").textContent = anyUp ? "COMFYUI READY" : "COMFYUI OFFLINE";
+    $("top-status-pill").className = `pill ${anyUp ? "pill-ok" : "pill-warn"}`;
+
+    populateDeskPickers();
+    drawFront();
+    drawRenders();
+    drawWorkflows();
+    drawSetup();
+    drawSound();
+  }
+
+  function populateDeskPickers() {
+    const ckptSel = $("desk-ckpt");
+    const ckpts = (state.models?.models || []).filter((m) => m.kind === "checkpoint").map((m) => m.name);
+    const liveCkpts = state.runtime?.live_checkpoints || [];
+    const allCkpts = [...new Set([...liveCkpts, ...ckpts])];
+    const prev = ckptSel.value;
+    ckptSel.textContent = "";
+    if (!allCkpts.length) {
+      const o = document.createElement("option");
+      o.value = "";
+      o.textContent = "No checkpoint detected (open Models)";
+      ckptSel.appendChild(o);
+    } else {
+      for (const c of allCkpts) {
+        const o = document.createElement("option");
+        o.value = c;
+        o.textContent = c;
+        ckptSel.appendChild(o);
+      }
+      if (prev && allCkpts.includes(prev)) ckptSel.value = prev;
+    }
+
+    const wfSel = $("desk-wf");
+    const prevWf = wfSel.value;
+    wfSel.textContent = "";
+    for (const w of state.workflows) {
+      const o = document.createElement("option");
+      o.value = w.path;
+      o.textContent = `${w.name}${w.is_copy ? " (copy)" : ""}`;
+      wfSel.appendChild(o);
+    }
+    if (prevWf) wfSel.value = prevWf;
+  }
+
+  function drawFront() {
+    const inProg = $("front-inprogress");
+    const saved = $("front-saved");
+    inProg.textContent = "";
+    saved.textContent = "";
+    const activeWfs = state.workflows.slice(0, 4);
+    if (!activeWfs.length) {
+      inProg.innerHTML = `<div class="muted">No workflows loaded yet. Open Image or Workflows to begin.</div>`;
+    } else {
+      for (const w of activeWfs) {
+        const btn = document.createElement("button");
+        btn.className = "wf-row-btn";
+        btn.innerHTML = `<strong>${w.name}</strong><span class="mono">${w.node_count} nodes${w.is_copy ? " · Studio copy" : " · original"}</span>`;
+        btn.onclick = () => { state.activeWorkflow = w; setRoom("image"); };
+        inProg.appendChild(btn);
+      }
+    }
+    if (!state.renders.length) {
+      saved.innerHTML = `<div class="muted">Finished renders appear here and in your Catbot V2 Generations card.</div>`;
+    } else {
+      for (const r of state.renders.slice(0, 4)) {
+        const btn = document.createElement("button");
+        btn.className = "wf-row-btn";
+        btn.innerHTML = `<strong>${r.title || "Render"}</strong><span class="mono">${r.checkpoint || "ComfyUI"} · score ${r.score ?? "—"}</span>`;
+        btn.onclick = () => { state.selectedRender = state.renders.indexOf(r); setRoom("image"); drawRenders(); };
+        saved.appendChild(btn);
+      }
+    }
+  }
+
+  function drawRenders() {
+    const frame = $("render-frame");
+    const strip = $("filmstrip");
+    const badge = $("critic-pill");
+    const actions = $("render-actions");
+    strip.textContent = "";
+    if (!state.renders.length) {
+      frame.innerHTML = `<div class="stack" style="text-align:center;padding:18px"><strong>Ready on the Desk</strong><span class="muted">Describe what you want on the left and press <b>Make it</b>, or open the Blinds to inspect ComfyUI live.</span></div>`;
+      badge.textContent = "AWAITING RENDER";
+      badge.className = "pill";
+      actions.hidden = true;
+      return;
+    }
+    const idx = Math.min(state.selectedRender, state.renders.length - 1);
+    const cur = state.renders[idx];
+    frame.innerHTML = `<img src="${base}/api/renders/${encodeURIComponent(cur.file_name)}" alt="${cur.title || "Studio render"}" />`;
+    const ok = cur.passed !== false;
+    badge.textContent = cur.score != null ? `${ok ? "✓" : "⚠"} CRITIC ${Math.round(cur.score * 100)}%` : "✓ RENDERED";
+    badge.className = `pill ${ok ? "pill-ok" : "pill-warn"}`;
+    $("critic-note").textContent = cur.summary || `${cur.checkpoint || "ComfyUI"} · ${cur.width || 1024}×${cur.height || 1024}`;
+    actions.hidden = false;
+    $("btn-dl-render").href = `${base}/api/renders/${encodeURIComponent(cur.file_name)}`;
+    $("btn-dl-render").download = cur.file_name;
+
+    state.renders.forEach((r, i) => {
+      const b = document.createElement("button");
+      b.className = `film-thumb ${i === idx ? "active" : ""}`;
+      b.title = r.title || r.file_name;
+      b.innerHTML = `<img src="${base}/api/renders/${encodeURIComponent(r.file_name)}" alt="" loading="lazy" />`;
+      b.onclick = () => { state.selectedRender = i; drawRenders(); };
+      strip.appendChild(b);
+    });
+  }
+
+  async function runMakeIt(seedOverride = null) {
+    if (state.busy) return;
+    const prompt = $("desk-prompt").value.trim();
+    if (!prompt) {
+      setStatus("Enter a prompt first before pressing Make it.");
+      return;
+    }
+    state.busy = true;
+    $("btn-make").disabled = true;
+    $("btn-stop").disabled = false;
+    $("desk-prog").classList.add("busy");
+    setStatus("Running workflow on ComfyUI + local Qwen3-VL Visual Critic…");
+    try {
+      const r = await post("/api/desk/make", {
+        title: prompt.slice(0, 48),
+        prompt,
+        negative_prompt: $("desk-neg").value.trim(),
+        checkpoint: $("desk-ckpt").value || null,
+        width: state.aspect[0],
+        height: state.aspect[1],
+        steps: Number($("desk-steps").value) || 20,
+        cfg: Number($("desk-cfg").value) || 6.5,
+        max_iterations: Number($("desk-rounds").value) || 1,
+        seed: seedOverride,
+        job_kind: state.room === "video" ? "video" : "image",
+      });
+      setStatus(r.message || "Render complete!");
+      await refreshAll();
+      state.selectedRender = 0;
+      drawRenders();
+    } catch (e) {
+      setStatus("Render failed: " + e.message);
+    } finally {
+      state.busy = false;
+      $("btn-make").disabled = false;
+      $("btn-stop").disabled = true;
+      $("desk-prog").classList.remove("busy");
+    }
+  }
+
+  function drawWorkflows() {
+    const list = $("wf-list");
+    const canvas = $("wf-canvas");
+    const insp = $("wf-inspector");
+    list.textContent = "";
+    for (const w of state.workflows) {
+      const b = document.createElement("button");
+      b.className = `wf-row-btn ${state.activeWorkflow?.path === w.path ? "active" : ""}`;
+      b.innerHTML = `<div class="row"><strong>${w.read_only ? "🔒 " : ""}${w.name}</strong><span class="pill ${w.missing_models?.length ? "pill-warn" : "pill-ok"}">${w.missing_models?.length ? `${w.missing_models.length} missing` : `${w.node_count} nodes`}</span></div><span class="mono">${w.is_copy ? "Studio copy" : "Read-only original (copy-on-edit)"}</span>`;
+      b.onclick = () => { state.activeWorkflow = w; loadWorkflowDetail(w); drawWorkflows(); };
+      list.appendChild(b);
+    }
+    if (!state.workflows.length) {
+      list.innerHTML = `<div class="muted">No workflows found. Import a .json or ComfyUI .png above.</div>`;
+      canvas.innerHTML = `<div class="muted">Select or import a workflow to inspect its nodes.</div>`;
+      insp.innerHTML = `<div class="muted">Copy-on-edit: originals are never modified.</div>`;
+      return;
+    }
+    if (state.activeWorkflow && !state.activeWorkflow._graph) {
+      loadWorkflowDetail(state.activeWorkflow);
+    }
+  }
+
+  async function loadWorkflowDetail(wf) {
+    try {
+      const d = await api(`/api/workflows/read?path=${encodeURIComponent(wf.path)}`);
+      wf._graph = d.graph;
+      wf._controls = d.controls || [];
+      renderWorkflowCanvas(wf);
+    } catch (e) {
+      $("wf-canvas").textContent = "Could not load workflow: " + e.message;
+    }
+  }
+
+  function renderWorkflowCanvas(wf) {
+    const canvas = $("wf-canvas");
+    const insp = $("wf-inspector");
+    const nodes = Object.entries(wf._graph?.nodes || {});
+    canvas.innerHTML = "";
+    const grid = document.createElement("div");
+    grid.style.cssText = "display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px;";
+    for (const [nid, node] of nodes) {
+      const c = document.createElement("div");
+      c.className = "card";
+      c.style.padding = "9px 10px";
+      const rows = Object.entries(node.inputs || {}).map(([k, v]) => {
+        const isLink = Array.isArray(v);
+        const val = isLink ? `← node #${v[0]}[${v[1]}]` : String(v).slice(0, 44);
+        const missing = (wf.missing_models || []).includes(String(v));
+        return `<div class="row"><span class="mono">${k}</span><span class="mono" style="color:${missing ? "var(--warn)" : isLink ? "var(--accent-2)" : "var(--accent)"}">${val}</span></div>`;
+      }).join("");
+      c.innerHTML = `<div class="row"><strong>#${nid} ${node.class_type}</strong></div>${rows}`;
+      grid.appendChild(c);
+    }
+    canvas.appendChild(grid);
+
+    insp.innerHTML = "";
+    const controls = wf._controls || [];
+    const form = document.createElement("form");
+    form.className = "stack";
+    const inputs = {};
+    for (const ctrl of controls) {
+      const f = document.createElement("div");
+      f.className = "field";
+      const l = document.createElement("label");
+      l.textContent = `${ctrl.label} (#${ctrl.node_id})`;
+      const inp = ctrl.kind === "prompt" || ctrl.kind === "negative" ? document.createElement("textarea") : document.createElement("input");
+      if (inp.tagName === "TEXTAREA") inp.rows = 2; else inp.type = ctrl.kind === "number" ? "number" : "text";
+      inp.value = ctrl.value ?? "";
+      inputs[ctrl.key] = { el: inp, kind: ctrl.kind };
+      f.append(l, inp);
+      form.appendChild(f);
+    }
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "submit";
+    saveBtn.className = "btn btn-accent";
+    saveBtn.textContent = "💾 Save as Studio Copy (Copy-on-Edit)";
+    form.appendChild(saveBtn);
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const values = {};
+      for (const [k, { el, kind }] of Object.entries(inputs)) {
+        values[k] = kind === "number" ? Number(el.value) : el.value;
+      }
+      saveBtn.disabled = true;
+      try {
+        const res = await post("/api/workflows/copy-edit", { source_path: wf.path, values });
+        setStatus(`Saved copy ${res.copy_path} (original untouched).`);
+        await refreshAll();
+      } catch (err) {
+        setStatus("Copy-edit failed: " + err.message);
+      } finally {
+        saveBtn.disabled = false;
+      }
+    };
+    insp.appendChild(form);
+  }
+
+  function drawSetup() {
+    const rt = state.runtime;
+    const box = $("setup-gpus");
+    const routeBox = $("setup-routing");
+    box.textContent = "";
+    if (!rt) {
+      box.innerHTML = `<div class="muted">Checking local ComfyUI installs…</div>`;
+      return;
+    }
+    const installs = rt.installs || [];
+    const anyUp = installs.some((i) => i.online);
+    $("setup-health-pill").textContent = anyUp ? "ALL READY" : "NEEDS START";
+    $("setup-health-pill").className = `pill ${anyUp ? "pill-ok" : "pill-warn"}`;
+    $("setup-health-note").textContent = `${installs.length} local ComfyUI install(s) discovered · OOM-isolated (oom_score_adj=700) · Loopback 127.0.0.1 only.`;
+
+    for (const inst of installs) {
+      const card = document.createElement("div");
+      card.className = `card ${inst.backend === "amd" ? "gpu-card-amd" : "gpu-card-nvidia"}`;
+      card.innerHTML = `
+        <div class="row">
+          <strong>${inst.backend === "amd" ? "🔴 AMD 16 GB" : "🟢 NVIDIA 8 GB"} — ${inst.name}</strong>
+          <span class="pill ${inst.online ? "pill-ok" : "pill-warn"}">${inst.online ? `ONLINE :${inst.default_port}` : `STOPPED :${inst.default_port}`}</span>
+        </div>
+        <div class="mono">${inst.root_dir}</div>
+        <div class="mono">${inst.comfy_version ? `ComfyUI v${inst.comfy_version}` : "Not responding"}${inst.managed_by_studio ? " · Studio-managed" : inst.online ? " · External process" : ""}</div>
+      `;
+      const row = document.createElement("div");
+      row.className = "row-start";
+      if (!inst.online) {
+        const start = document.createElement("button");
+        start.className = "btn btn-accent btn-sm";
+        start.textContent = "▶ Start ComfyUI";
+        start.onclick = async () => {
+          start.disabled = true;
+          try { await post(`/api/runtime/${encodeURIComponent(inst.id)}/start`, {}); await refreshAll(); } catch (e) { setStatus(e.message); }
+        };
+        row.appendChild(start);
+      } else if (inst.managed_by_studio) {
+        const stop = document.createElement("button");
+        stop.className = "btn btn-danger btn-sm";
+        stop.textContent = "■ Stop";
+        stop.onclick = async () => {
+          stop.disabled = true;
+          await post(`/api/runtime/${encodeURIComponent(inst.id)}/stop`, {});
+          await refreshAll();
+        };
+        row.appendChild(stop);
+      }
+      card.appendChild(row);
+      box.appendChild(card);
+    }
+
+    const routing = rt.routing || { image_install: "comfyui-amd", video_install: "comfyui-amd", audio_install: "comfyui", idle_stop_minutes: 15 };
+    routeBox.textContent = "";
+    for (const [key, label] of [["image_install", "Image Desk jobs"], ["video_install", "Video Desk jobs"], ["audio_install", "Sound / Rap Battle jobs"]]) {
+      const r = document.createElement("div");
+      r.className = "row";
+      const lbl = document.createElement("span");
+      lbl.textContent = label;
+      const sel = document.createElement("select");
+      for (const inst of installs) {
+        const o = document.createElement("option");
+        o.value = inst.id;
+        o.textContent = `${inst.name} (${inst.backend.toUpperCase()} :${inst.default_port})`;
+        sel.appendChild(o);
+      }
+      sel.value = routing[key] || installs[0]?.id || "";
+      sel.onchange = async () => {
+        routing[key] = sel.value;
+        await put("/api/runtime/routing", routing);
+        await refreshAll();
+      };
+      r.append(lbl, sel);
+      routeBox.appendChild(r);
+    }
+    $("setup-idle").value = String(routing.idle_stop_minutes ?? 15);
+    $("setup-idle").onchange = async (e) => {
+      routing.idle_stop_minutes = Number(e.target.value) || 0;
+      await put("/api/runtime/routing", routing);
+    };
+  }
+
+  function drawSound() {
+    const warn = $("battle-warn");
+    const same = state.voiceA === state.voiceB && $("rap-voice-a").value.trim().toLowerCase() === $("rap-voice-b").value.trim().toLowerCase();
+    warn.hidden = !same;
+    const out = $("battle-output");
+    out.textContent = "";
+    if (!state.battles.length) {
+      out.innerHTML = `<div class="muted">Pick two rappers and press <b>Start Rap Battle</b> to generate bar-aligned verses on your local AI.</div>`;
+      return;
+    }
+    const latest = state.battles[0];
+    const card = document.createElement("div");
+    card.className = "card";
+    card.innerHTML = `
+      <div class="row"><strong>🎤 ${latest.spec.theme}</strong><span class="pill pill-ok">${latest.stage.toUpperCase()} · ${latest.spec.bpm} BPM</span></div>
+      <div class="verses-grid">
+        <div class="card rapper-card" style="--seat:var(--identity-coral)"><strong>${latest.spec.rapper_a.name}</strong><div style="white-space:pre-wrap">${(latest.verse_a || []).join("\n")}</div></div>
+        <div class="card rapper-card" style="--seat:var(--identity-purple)"><strong>${latest.spec.rapper_b.name}</strong><div style="white-space:pre-wrap">${(latest.verse_b || []).join("\n")}</div></div>
+      </div>`;
+    out.appendChild(card);
+  }
+
+  async function openModelsModal() {
+    $("models-modal").hidden = false;
+    const data = await api("/api/models").catch(() => ({ models: [], downloads: [], free_disk_bytes: 0 }));
+    state.models = data;
+    $("models-disk").textContent = data.free_disk_bytes ? `Free disk: ${fmtBytes(data.free_disk_bytes)}` : "";
+    const installed = $("models-installed");
+    installed.textContent = "";
+    for (const m of (data.models || []).slice(0, 40)) {
+      const row = document.createElement("div");
+      row.className = "row";
+      row.innerHTML = `<div><strong>${m.name}</strong> <span class="pill">${m.kind}</span></div><div class="row-start"><span class="mono">${fmtBytes(m.size_bytes)}</span><span class="pill ${m.fit_16gb === "fits_comfortably" ? "pill-ok" : "pill-warn"}">16G:${m.fit_16gb.replace("_", " ")}</span></div>`;
+      installed.appendChild(row);
+    }
+    if (!(data.models || []).length) installed.innerHTML = `<div class="muted">No local models found yet.</div>`;
+
+    const dlBox = $("models-downloads");
+    dlBox.textContent = "";
+    for (const d of (data.downloads || [])) {
+      const row = document.createElement("div");
+      row.className = "row";
+      const info = document.createElement("div");
+      info.innerHTML = `<strong>${d.file_name}</strong> <span class="mono">${fmtBytes(d.size_bytes)}</span>`;
+      const kindSel = document.createElement("select");
+      for (const k of ["checkpoint", "lora", "vae", "control_net", "clip"]) {
+        const o = document.createElement("option"); o.value = k; o.textContent = k; kindSel.appendChild(o);
+      }
+      kindSel.value = d.guessed_kind;
+      const btn = document.createElement("button");
+      btn.className = "btn btn-accent btn-sm";
+      btn.textContent = "+ Copy to ComfyUI";
+      btn.onclick = async () => {
+        btn.disabled = true;
+        try {
+          await post("/api/models/import-local", { file_name: d.file_name, kind: kindSel.value });
+          btn.textContent = "✓ Imported";
+          await refreshAll();
+        } catch (e) { btn.textContent = e.message; }
+      };
+      const right = document.createElement("div");
+      right.className = "row-start";
+      right.append(kindSel, btn);
+      row.append(info, right);
+      dlBox.appendChild(row);
+    }
+    if (!(data.downloads || []).length) dlBox.innerHTML = `<div class="muted">No .safetensors files in ~/Downloads.</div>`;
+  }
+
+  // ---- Wire static listeners ----
+  document.querySelectorAll(".room-tab").forEach((b) => { b.onclick = () => setRoom(b.dataset.room); });
+  document.querySelectorAll(".arc-portal").forEach((b) => { b.onclick = () => setRoom(b.dataset.go); });
+  $("btn-blinds").onclick = () => setBlinds(!state.blindsOpen);
+  $("btn-hud-close").onclick = () => setBlinds(false);
+  $("btn-hud-make").onclick = () => runMakeIt();
+  $("btn-make").onclick = () => runMakeIt();
+  $("btn-stop").onclick = () => post("/tools/stop", {}).then(() => setStatus("Stop requested."));
+  $("btn-more-like").onclick = () => runMakeIt(Math.floor(Math.random() * 2147483000));
+  $("btn-change-this").onclick = () => { $("desk-prompt").focus(); setStatus("Adjust your prompt on the left and press Make it."); };
+  $("btn-models").onclick = openModelsModal;
+  $("btn-models-close").onclick = () => { $("models-modal").hidden = true; };
+  $("btn-refresh").onclick = refreshAll;
+
+  document.querySelectorAll("[data-aspect]").forEach((b) => {
+    b.onclick = () => {
+      document.querySelectorAll("[data-aspect]").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+      state.aspect = b.dataset.aspect.split("x").map(Number);
+    };
+  });
+
+  $("front-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const text = $("front-input").value.trim();
+    if (!text) return;
+    $("front-reply").hidden = false;
+    $("front-reply").textContent = "Thinking of ideas…";
+    try {
+      const r = await post("/api/producer/say", { text });
+      $("front-reply").textContent = r.reply;
+      if (r.suggested_prompt) $("desk-prompt").value = r.suggested_prompt;
+    } catch (err) {
+      $("front-reply").textContent = "Producer error: " + err.message;
+    }
+  };
+
+  $("desk-pic-input").onchange = async (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    const buf = new Uint8Array(await f.arrayBuffer());
+    let bin = "";
+    for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+    try {
+      const r = await post("/api/input-picture", { name: f.name, content_base64: btoa(bin) });
+      setStatus(`Handed '${r.file_name}' to ComfyUI input/ (never overwrites).`);
+    } catch (err) { setStatus("Picture upload failed: " + err.message); }
+    e.target.value = "";
+  };
+
+  $("wf-import-input").onchange = async (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    const buf = new Uint8Array(await f.arrayBuffer());
+    let bin = "";
+    for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+    try {
+      const r = await post("/api/workflows/import", { name: f.name, content_base64: btoa(bin) });
+      setStatus(`Imported workflow '${r.name}' (${r.node_count} nodes).`);
+      await refreshAll();
+    } catch (err) { setStatus("Import failed: " + err.message); }
+    e.target.value = "";
+  };
+
+  $("hf-search-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const q = $("hf-query").value.trim();
+    if (!q) return;
+    const box = $("hf-results");
+    box.textContent = "Searching Hugging Face (SFW filtered)…";
+    try {
+      const r = await api(`/api/models/hf-search?q=${encodeURIComponent(q)}`);
+      box.textContent = "";
+      for (const item of (r.results || [])) {
+        const d = document.createElement("div");
+        d.className = "row";
+        d.innerHTML = `<a href="https://huggingface.co/${item.id}" target="_blank" rel="noopener" style="color:var(--accent)">${item.id}</a><span class="mono">⬇ ${item.downloads || 0}</span>`;
+        box.appendChild(d);
+      }
+      if (!(r.results || []).length) box.textContent = "No safe ComfyUI matches found.";
+    } catch (err) { box.textContent = "Search failed: " + err.message; }
+  };
+
+  document.querySelectorAll("[data-voice-a]").forEach((b) => {
+    b.onclick = () => {
+      state.voiceA = b.dataset.voiceA;
+      document.querySelectorAll("[data-voice-a]").forEach((x) => x.classList.toggle("active", x === b));
+      drawSound();
+    };
+  });
+  document.querySelectorAll("[data-voice-b]").forEach((b) => {
+    b.onclick = () => {
+      state.voiceB = b.dataset.voiceB;
+      document.querySelectorAll("[data-voice-b]").forEach((x) => x.classList.toggle("active", x === b));
+      drawSound();
+    };
+  });
+  $("rap-voice-a").oninput = drawSound;
+  $("rap-voice-b").oninput = drawSound;
+
+  $("btn-battle-start").onclick = async () => {
+    const btn = $("btn-battle-start");
+    btn.disabled = true;
+    btn.textContent = "🎤 Writing bars…";
+    try {
+      await post("/api/battles/start", {
+        theme: $("battle-theme").value.trim() || "Local Dual-GPU vs The Cloud",
+        rapper_a_name: $("rap-name-a").value.trim() || "MC Vulkan",
+        rapper_b_name: $("rap-name-b").value.trim() || "MC Tensor",
+        voice_a_source: state.voiceA,
+        voice_a_name: $("rap-voice-a").value.trim() || "Deep Studio A",
+        voice_b_source: state.voiceB,
+        voice_b_name: $("rap-voice-b").value.trim() || "Sharp Flow B",
+      });
+      await refreshAll();
+    } catch (e) {
+      $("battle-output").textContent = "Battle failed: " + e.message;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "▶ Start Rap Battle";
+    }
+  };
+
+  setRoom(state.room);
+  refreshAll();
 })();

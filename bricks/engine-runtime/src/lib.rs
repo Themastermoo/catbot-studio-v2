@@ -1,10 +1,15 @@
 //! Dual-GPU ComfyUI & VoiceStudio Runtime Brick (`studio.runtime/v1`).
 //!
-//! Discovers existing local installs (such as `~/Toolbox/ComfyUI` for NVIDIA and
-//! `~/Toolbox/ComfyUI-AMD` for AMD), maps each install to its GPU backend and loopback port,
-//! enforces 127.0.0.1-only launches, and prepares OOM-isolated process specs (`REQ-001..003`, `REQ-047`).
+//! Discovers existing local installs (such as `~/Toolbox/ComfyUI` for NVIDIA `:8188` and
+//! `~/Toolbox/ComfyUI-AMD` for AMD `:8189`), supervises Studio-started loopback processes with
+//! Linux OOM isolation (`oom_score_adj = 700`), persists per-job GPU routing, and enforces
+//! idle auto-stop (`REQ-001..003`, `REQ-047`).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -42,16 +47,62 @@ pub struct RuntimeLaunchSpec {
     pub idle_stop_minutes: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JobRouting {
+    /// Preferred install id (e.g. "comfyui-amd" or "comfyui") for image jobs.
+    pub image_install: String,
+    /// Preferred install id for video jobs.
+    pub video_install: String,
+    /// Preferred install id for audio / battle jobs.
+    pub audio_install: String,
+    /// Idle minutes before Studio stops ComfyUI instances it started itself (0 = never).
+    pub idle_stop_minutes: u64,
+}
+
+impl Default for JobRouting {
+    fn default() -> Self {
+        Self {
+            image_install: "comfyui-amd".into(),
+            video_install: "comfyui-amd".into(),
+            audio_install: "comfyui".into(),
+            idle_stop_minutes: DEFAULT_IDLE_STOP_MINUTES,
+        }
+    }
+}
+
+impl JobRouting {
+    pub fn load(data_dir: &Path) -> Self {
+        std::fs::read_to_string(data_dir.join("runtime-routing.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, data_dir: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(data_dir.join("runtime-routing.json"), bytes).map_err(|e| e.to_string())
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum RuntimeError {
     #[error("refusing non-loopback listen host '{0}'")]
     NonLoopbackHost(String),
     #[error("ComfyUI install at '{0}' is missing main.py or comfy/")]
     InvalidInstall(String),
+    #[error("failed to start ComfyUI '{0}': {1}")]
+    SpawnFailed(String, String),
 }
 
 fn find_venv_python(dir: &Path) -> PathBuf {
-    for rel in [".venv/bin/python", "venv/bin/python", ".venv/Scripts/python.exe", "venv/Scripts/python.exe"] {
+    for rel in [
+        ".venv/bin/python",
+        "venv/bin/python",
+        ".venv/Scripts/python.exe",
+        "venv/Scripts/python.exe",
+    ] {
         let cand = dir.join(rel);
         if cand.is_file() {
             return cand;
@@ -73,7 +124,7 @@ fn classify_backend(dir_name: &str) -> (GpuBackend, u16) {
     }
 }
 
-/// Scans `roots` (typically `$HOME` and `$HOME/Toolbox`) for folders whose name starts with
+/// Scans `roots` (typically `$HOME/Toolbox` and `$HOME`) for folders whose name starts with
 /// `ComfyUI` and contain `main.py` + `comfy/`.
 pub fn discover_comfy_installs(roots: &[PathBuf]) -> Vec<ComfyInstall> {
     let mut found = Vec::new();
@@ -143,12 +194,158 @@ pub fn build_launch_spec(
     })
 }
 
+struct ManagedProc {
+    child: Child,
+    port: u16,
+    last_used: Instant,
+}
+
+/// Supervises only ComfyUI processes that Studio itself launched (never kills user-started copies).
+pub struct RuntimeSupervisor {
+    procs: Mutex<HashMap<String, ManagedProc>>,
+}
+
+impl Default for RuntimeSupervisor {
+    fn default() -> Self {
+        Self {
+            procs: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl RuntimeSupervisor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_managed_running(&self, install_id: &str) -> bool {
+        let mut procs = self.procs.lock().unwrap();
+        if let Some(entry) = procs.get_mut(install_id) {
+            if matches!(entry.child.try_wait(), Ok(None)) {
+                return true;
+            }
+            procs.remove(install_id);
+        }
+        false
+    }
+
+    pub fn touch(&self, install_id: &str) {
+        if let Some(entry) = self.procs.lock().unwrap().get_mut(install_id) {
+            entry.last_used = Instant::now();
+        }
+    }
+
+    pub fn start(&self, install: &ComfyInstall, idle_stop_minutes: u64) -> Result<u16, RuntimeError> {
+        let spec = build_launch_spec(install, install.default_port, idle_stop_minutes)?;
+        let mut procs = self.procs.lock().unwrap();
+        if let Some(entry) = procs.get_mut(&install.id)
+            && matches!(entry.child.try_wait(), Ok(None))
+        {
+            entry.last_used = Instant::now();
+            return Ok(entry.port);
+        }
+        let child = Command::new(&install.python_bin)
+            .args(&spec.args)
+            .current_dir(&install.root_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| RuntimeError::SpawnFailed(install.id.clone(), e.to_string()))?;
+
+        // Raise Linux OOM score so memory pressure terminates ComfyUI before Catbot V2 (REQ-047).
+        #[cfg(target_os = "linux")]
+        {
+            let oom_path = format!("/proc/{}/oom_score_adj", child.id());
+            let _ = std::fs::write(oom_path, spec.oom_score_adj.to_string());
+        }
+
+        let port = spec.port;
+        procs.insert(
+            install.id.clone(),
+            ManagedProc {
+                child,
+                port,
+                last_used: Instant::now(),
+            },
+        );
+        Ok(port)
+    }
+
+    pub fn stop(&self, install_id: &str) -> bool {
+        if let Some(mut entry) = self.procs.lock().unwrap().remove(install_id) {
+            let _ = entry.child.kill();
+            let _ = entry.child.wait();
+            return true;
+        }
+        false
+    }
+
+    pub fn stop_idle(&self, idle_minutes: u64) -> Vec<String> {
+        if idle_minutes == 0 {
+            return Vec::new();
+        }
+        let limit = Duration::from_secs(idle_minutes * 60);
+        let mut stopped = Vec::new();
+        let mut procs = self.procs.lock().unwrap();
+        let expired: Vec<String> = procs
+            .iter()
+            .filter(|(_, p)| p.last_used.elapsed() >= limit)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in expired {
+            if let Some(mut entry) = procs.remove(&id) {
+                let _ = entry.child.kill();
+                let _ = entry.child.wait();
+                stopped.push(id);
+            }
+        }
+        stopped
+    }
+
+    pub fn stop_all(&self) {
+        let mut procs = self.procs.lock().unwrap();
+        for (_, mut entry) in procs.drain() {
+            let _ = entry.child.kill();
+            let _ = entry.child.wait();
+        }
+    }
+}
+
+impl Drop for RuntimeSupervisor {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
+/// Resolves the ComfyUI loopback URL for a job kind (`image` / `video` / `audio`), preferring the
+/// routed install if detected, otherwise falling back to the first detected install or `fallback`.
+pub fn resolve_comfy_url_for_job(
+    installs: &[ComfyInstall],
+    routing: &JobRouting,
+    job_kind: &str,
+    fallback: &str,
+) -> String {
+    let want = match job_kind {
+        "video" => &routing.video_install,
+        "audio" => &routing.audio_install,
+        _ => &routing.image_install,
+    };
+    if let Some(found) = installs.iter().find(|i| i.id.eq_ignore_ascii_case(want)) {
+        return format!("http://127.0.0.1:{}", found.default_port);
+    }
+    if let Some(first) = installs.first() {
+        return format!("http://127.0.0.1:{}", first.default_port);
+    }
+    fallback.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn discovers_nvidia_and_amd_comfyui_installs_and_builds_loopback_spec() {
+    fn discovers_nvidia_and_amd_comfyui_installs_and_routes_jobs() {
         let dir = std::env::temp_dir().join(format!("studio-rt-{}", std::process::id()));
         let nv = dir.join("ComfyUI");
         let amd = dir.join("ComfyUI-AMD");
@@ -163,6 +360,16 @@ mod tests {
         assert_eq!(installs[0].default_port, 8188);
         assert_eq!(installs[1].backend, GpuBackend::Amd);
         assert_eq!(installs[1].default_port, 8189);
+
+        let routing = JobRouting::default();
+        assert_eq!(
+            resolve_comfy_url_for_job(&installs, &routing, "image", "http://127.0.0.1:8188"),
+            "http://127.0.0.1:8189"
+        );
+        assert_eq!(
+            resolve_comfy_url_for_job(&installs, &routing, "audio", "http://127.0.0.1:8188"),
+            "http://127.0.0.1:8188"
+        );
 
         let spec = build_launch_spec(&installs[1], 8189, DEFAULT_IDLE_STOP_MINUTES).unwrap();
         assert_eq!(spec.listen_host, "127.0.0.1");
