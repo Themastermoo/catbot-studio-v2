@@ -1,0 +1,10 @@
+[package]
+name = "engine-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dual-GPU ComfyUI & VoiceStudio discovery, per-card launcher, idle stop, and OOM isolation."
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

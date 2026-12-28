@@ -45,6 +45,7 @@ struct StudioState {
     http: reqwest::Client,
     foundation: StudioFoundation,
     stop_flag: Arc<AtomicBool>,
+    shutdown: Arc<tokio::sync::Notify>,
 }
 
 /// Live ComfyUI HTTP adapter implementing `RenderEnginePort`.
@@ -552,16 +553,85 @@ async fn studio_home_door_guard(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
+fn default_comfy_roots() -> Vec<PathBuf> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    vec![home.join("Toolbox"), home]
+}
+
 fn build_studio_router(state: Arc<StudioState>) -> Router {
     Router::new()
         .route(protocol::HEALTH_PATH, get(health))
         .route(protocol::TOOLS_PATH, get(tools))
+        .route("/api/runtime", get(runtime_info))
+        .route("/api/models", get(local_models_info))
+        .route("/api/ideas", get(producer_ideas))
+        .route("/api/shutdown", post(trigger_shutdown))
         .route("/tools/produce_concept", post(produce_concept))
         .route("/tools/stop", post(stop_active_run))
         .route("/", get(desk))
         .route("/desk", get(desk))
         .with_state(state)
         .layer(middleware::from_fn(studio_home_door_guard))
+}
+
+async fn runtime_info(
+    headers: HeaderMap,
+    State(st): State<Arc<StudioState>>,
+) -> Result<Json<Value>, StatusCode> {
+    check_key(&headers, &st.expected_key)?;
+    let installs = engine_runtime::discover_comfy_installs(&default_comfy_roots());
+    Ok(Json(json!({
+        "contract": engine_runtime::CONTRACT,
+        "active_comfy_url": st.comfy_url,
+        "installs": installs,
+    })))
+}
+
+async fn local_models_info(
+    headers: HeaderMap,
+    State(st): State<Arc<StudioState>>,
+) -> Result<Json<Value>, StatusCode> {
+    check_key(&headers, &st.expected_key)?;
+    let installs = engine_runtime::discover_comfy_installs(&default_comfy_roots());
+    let mut files = Vec::new();
+    for inst in &installs {
+        files.extend(model_vault::scan_comfy_models(&inst.root_dir));
+    }
+    Ok(Json(json!({
+        "contract": model_vault::CONTRACT,
+        "count": files.len(),
+        "models": files,
+    })))
+}
+
+async fn producer_ideas(
+    headers: HeaderMap,
+    State(st): State<Arc<StudioState>>,
+) -> Result<Json<Value>, StatusCode> {
+    check_key(&headers, &st.expected_key)?;
+    Ok(Json(json!({
+        "contract": producer_mind::CONTRACT,
+        "image": producer_mind::starter_ideas(producer_mind::StudioMedium::Image),
+        "sound": producer_mind::starter_ideas(producer_mind::StudioMedium::Sound),
+        "video": producer_mind::starter_ideas(producer_mind::StudioMedium::Video),
+        "battle_contract": audio_battle::CONTRACT,
+        "blinds_contract": comfy_blinds::CONTRACT,
+    })))
+}
+
+async fn trigger_shutdown(
+    headers: HeaderMap,
+    State(st): State<Arc<StudioState>>,
+) -> Result<Json<Value>, StatusCode> {
+    check_key(&headers, &st.expected_key)?;
+    let notify = st.shutdown.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        notify.notify_waiters();
+    });
+    Ok(Json(json!({ "ok": true, "shutting_down": true })))
 }
 
 async fn fetch_comfy_checkpoints(client: &reqwest::Client, comfy_url: &str) -> Vec<String> {
@@ -760,19 +830,15 @@ async fn desk(
 ) -> Result<Html<String>, StatusCode> {
     check_key(&headers, &st.expected_key)?;
     let checkpoints = fetch_comfy_checkpoints(&st.http, &st.comfy_url).await;
-    Ok(Html(format!(
-        "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Catbot Studio V2</title></head>\
-         <body style='margin:0;background:#0b0f17;color:#e5edf8;font-family:system-ui;padding:20px'>\
-         <h2>Catbot Studio V2 — Desk &amp; Blinds</h2>\
-         <p>Out-of-process AGPL-3.0 engine online on 127.0.0.1 (expansion.v2, dual-GPU lease ready).</p>\
-         <p>ComfyUI: <code>{}</code> ({} checkpoint(s): {:?})</p>\
-         <p>Local Visual Critic: <code>{}</code> on <code>{}</code></p>\
-         </body></html>",
-        st.comfy_url,
-        checkpoints.len(),
-        checkpoints,
-        st.critic_model,
-        st.ollama_url
+    let installs = engine_runtime::discover_comfy_installs(&default_comfy_roots());
+    let ckpt_json = serde_json::to_string(&checkpoints).unwrap_or_else(|_| "[]".into());
+    let inst_json = serde_json::to_string(&installs).unwrap_or_else(|_| "[]".into());
+    Ok(Html(studio_ui::render_desk_html(
+        &st.comfy_url,
+        &st.critic_model,
+        &st.ollama_url,
+        &ckpt_json,
+        &inst_json,
     )))
 }
 
@@ -808,6 +874,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .build()?;
+    let shutdown = Arc::new(tokio::sync::Notify::new());
     let state = Arc::new(StudioState {
         expected_key,
         comfy_url,
@@ -818,13 +885,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         http,
         foundation,
         stop_flag: Arc::new(AtomicBool::new(false)),
+        shutdown: shutdown.clone(),
     });
 
     let app = build_studio_router(state);
 
     let listener = tokio::net::TcpListener::bind(listen).await?;
     println!("Catbot Studio V2 listening on http://{listen}");
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            shutdown.notified().await;
+        })
+        .await?;
     Ok(())
 }
 
@@ -856,6 +928,7 @@ mod tests {
             http: reqwest::Client::new(),
             foundation,
             stop_flag: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(tokio::sync::Notify::new()),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

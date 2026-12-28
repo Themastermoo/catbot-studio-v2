@@ -1,0 +1,9 @@
+[package]
+name = "model-vault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local ComfyUI checkpoint/LoRA/VAE scanner, deterministic VRAM fit, and approval-gated model importer."
+
+[dependencies]
+serde.workspace = true

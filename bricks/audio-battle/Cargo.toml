@@ -1,0 +1,9 @@
+[package]
+name = "audio-battle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Modular Sound Studio & bar-aligned Rap Battle audio pipeline for Catbot Studio V2."
+
+[dependencies]
+serde.workspace = true

@@ -2,9 +2,15 @@
 resolver = "3"
 members = [
     "foundation/studio-foundation",
+    "bricks/engine-runtime",
+    "bricks/model-vault",
     "bricks/workflow-architect",
+    "bricks/comfy-blinds",
     "bricks/visual-critic",
+    "bricks/producer-mind",
     "bricks/iteration-loop",
+    "bricks/audio-battle",
+    "crates/studio-ui",
     "crates/studio-engine",
 ]
 
@@ -33,6 +39,12 @@ gpu-lease = { path = "../CatbotV2/bricks/gpu-lease" }
 sql-ledger = { path = "../CatbotV2/bricks/sql-ledger" }
 
 studio-foundation = { path = "foundation/studio-foundation" }
+engine-runtime = { path = "bricks/engine-runtime" }
+model-vault = { path = "bricks/model-vault" }
 workflow-architect = { path = "bricks/workflow-architect" }
+comfy-blinds = { path = "bricks/comfy-blinds" }
 visual-critic = { path = "bricks/visual-critic" }
+producer-mind = { path = "bricks/producer-mind" }
 iteration-loop = { path = "bricks/iteration-loop" }
+audio-battle = { path = "bricks/audio-battle" }
+studio-ui = { path = "crates/studio-ui" }

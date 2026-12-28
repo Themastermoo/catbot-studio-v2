@@ -1,20 +1,28 @@
 # Catbot Studio V2
 
-Out-of-process **AGPL-3.0** multi-modal studio expansion for **Catbot V2**, redesigned on the **Foundation + Modular Rust Bricks** architecture.
+Out-of-process **AGPL-3.0-or-later** ComfyUI + multi-modal studio module for **Catbot V2**, built on the **Foundation + Modular Rust Bricks** architecture and managed independently via Catbot V2's **`🧩 Modules`** Fence (`catbot-module.json`).
 
-## Architecture
+## Workspace Layout
 
-- **License firewall:** Imports Catbot V2's shared `Apache-2.0` bricks (`catbot-connector-sdk`, `sql-ledger`, `gpu-lease`, `comfy-graph`, `asset-bus`) one-way and runs as a separate loopback process on `127.0.0.1`. Zero AGPL/GPL code ever enters `CatbotV2`.
+- **License firewall:** Imports Catbot V2's shared `Apache-2.0` bricks (`catbot-connector-sdk`, `sql-ledger`, `gpu-lease`, `comfy-graph`, `asset-bus`) one-way and runs as a separate loopback process on `127.0.0.1:8799`. Zero AGPL code ever enters `CatbotV2`.
 - **`foundation/studio-foundation`:** WAL SQLite `studio.db` via `sql-ledger` + `studio.lock` process ownership + `expansion.toml` manifest self-check.
-- **`bricks/workflow-architect`:** Local Node/Subgraph Index, deterministic `comfy-graph` validation (catching bad wires and missing models before ComfyUI runs), and strict **copy-on-edit** workflow protection (original user workflows stay byte-for-byte untouched).
+- **`bricks/engine-runtime` (`studio.runtime/v1`):** Discovers local `~/Toolbox/ComfyUI` (:8188 NVIDIA) & `~/Toolbox/ComfyUI-AMD` (:8189 AMD) installs, builds loopback-only OOM-isolated launch specs, and manages idle auto-stop.
+- **`bricks/model-vault` (`studio.models/v1`):** Scans local ComfyUI checkpoints/LoRAs/VAEs/ControlNets/CLIPs and computes deterministic VRAM fit.
+- **`bricks/workflow-architect`:** Local Node/Subgraph Index, deterministic `comfy-graph` validation, and strict **copy-on-edit** workflow protection.
+- **`bricks/comfy-blinds` (`studio.blinds/v1`):** 2-way Blinds controls + `assets/hands.js` bridge over live ComfyUI.
 - **`bricks/visual-critic`:** Local-only 4B–8B VLM structured `CritiqueVerdict` evaluating renders against an Art Director's `CreativeBrief`.
-- **`bricks/iteration-loop`:** 2-Tier Autonomous Concept-Art Pipeline—leases the 16 GB AMD GPU exclusively to ComfyUI while keeping the 4B–8B Visual Critic resident on the 8 GB NVIDIA GPU, enforces the upfront Budgeted Run cap `N` and instant **Stop**, and returns finalists + the saved reusable workflow.
-- **`crates/studio-engine`:** Loopback `127.0.0.1` server answering `/health`, `/tools`, `/tools/produce_concept`, `/tools/stop`, and `/desk` (interactive Blinds Open/Closed UI), wired to live ComfyUI (`127.0.0.1:8188`) and local Ollama VLM (`qwen3-vl:4b-instruct` on `127.0.0.1:11434`), authenticated by `x-catbot-expansion-key`.
+- **`bricks/producer-mind` (`studio.producer/v1`):** Ideas-first Studio Producer persona (`prompts/producer.md`), **Make it** gate, and Change-This / More-Like-This flow.
+- **`bricks/iteration-loop`:** 2-Tier dual-GPU autonomous concept-art loop with Budgeted Run cap `N` and instant **Stop**.
+- **`bricks/audio-battle` (`studio.audio/v1`):** Modular Sound Studio & bar-aligned Rap Battle pipeline.
+- **`crates/studio-ui` (`studio.ui/v1`):** Zero-CDN interactive Studio Desk & Blinds UI served at `/x/studio/desk`.
+- **`crates/studio-engine`:** Loopback `127.0.0.1:8799` server answering `/health`, `/tools`, `/api/runtime`, `/api/models`, `/api/ideas`, `/api/shutdown`, `/tools/produce_concept`, `/tools/stop`, and `/desk`.
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full contract map.
 
 ## Build, Test & Run
 
 ```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets
-CATBOT_EXPANSION_LISTEN=127.0.0.1:8799 cargo run -p studio-engine
+cargo test --workspace --offline
+cargo clippy --workspace --all-targets --offline -- -D warnings
+cargo build --release --offline -p studio-engine
 ```

@@ -1,0 +1,8 @@
+[package]
+name = "studio-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-CDN embedded HTML/CSS/JS assets for Catbot Studio V2 Desk & Blinds."
+
+[dependencies]

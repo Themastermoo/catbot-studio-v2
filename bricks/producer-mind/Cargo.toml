@@ -1,0 +1,9 @@
+[package]
+name = "producer-mind"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Studio Producer persona, ideas-first suggestions, Make-It gate, and Catbot V2 AI engine bridge."
+
+[dependencies]
+serde.workspace = true
