@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "asset-bus"
-version = "0.1.0-alpha.0"
+version = "0.2.0-alpha.0"
 dependencies = [
  "chrono",
  "serde",
@@ -135,7 +135,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "catbot-connector-sdk"
-version = "0.1.0-alpha.0"
+version = "0.2.0-alpha.0"
 dependencies = [
  "semver",
  "serde",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "comfy-graph"
-version = "0.1.0-alpha.0"
+version = "0.2.0-alpha.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -433,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "gpu-lease"
-version = "0.1.0-alpha.0"
+version = "0.2.0-alpha.0"
 dependencies = [
  "serde",
  "thiserror",
@@ -1322,7 +1322,7 @@ dependencies = [
 
 [[package]]
 name = "sql-ledger"
-version = "0.1.0-alpha.0"
+version = "0.2.0-alpha.0"
 dependencies = [
  "chrono",
  "rusqlite",
