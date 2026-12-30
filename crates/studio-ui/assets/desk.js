@@ -126,24 +126,40 @@
 
   function populateDeskPickers() {
     const ckptSel = $("desk-ckpt");
-    const ckpts = (state.models?.models || []).filter((m) => m.kind === "checkpoint").map((m) => m.name);
-    const liveCkpts = state.runtime?.live_checkpoints || [];
-    const allCkpts = [...new Set([...liveCkpts, ...ckpts])];
+    const localModels = state.models?.models || [];
+    const ckpts = [...new Set([
+      ...(state.runtime?.live_checkpoints || []),
+      ...localModels.filter((m) => m.kind === "checkpoint").map((m) => m.name),
+    ])];
+    const diffModels = [...new Set([
+      ...(state.runtime?.live_diffusion_models || []),
+      ...localModels.filter((m) => m.kind === "diffusion_model").map((m) => m.name),
+    ])].filter((name) => !name.toLowerCase().includes("acestep"));
+
+    const allSelectable = [...ckpts, ...diffModels];
     const prev = ckptSel.value;
     ckptSel.textContent = "";
-    if (!allCkpts.length) {
+    if (!allSelectable.length) {
       const o = document.createElement("option");
       o.value = "";
-      o.textContent = "No checkpoint detected (open Models)";
+      o.textContent = "No models detected (open 📦 Models)";
       ckptSel.appendChild(o);
     } else {
-      for (const c of allCkpts) {
-        const o = document.createElement("option");
-        o.value = c;
-        o.textContent = c;
-        ckptSel.appendChild(o);
-      }
-      if (prev && allCkpts.includes(prev)) ckptSel.value = prev;
+      const addGroup = (label, list) => {
+        if (!list.length) return;
+        const g = document.createElement("optgroup");
+        g.label = label;
+        for (const c of list) {
+          const o = document.createElement("option");
+          o.value = c;
+          o.textContent = c;
+          g.appendChild(o);
+        }
+        ckptSel.appendChild(g);
+      };
+      addGroup("Checkpoints", ckpts);
+      addGroup("Diffusion / UNet Models", diffModels);
+      if (prev && allSelectable.includes(prev)) ckptSel.value = prev;
     }
 
     const wfSel = $("desk-wf");
@@ -360,9 +376,34 @@
     insp.appendChild(form);
   }
 
+  let managedPollTimer = null;
+
+  function ensureManagedPoll(running) {
+    if (running && !managedPollTimer) {
+      managedPollTimer = setInterval(async () => {
+        try {
+          const st = await api("/api/runtime/managed/status");
+          if (state.runtime && state.runtime.managed) {
+            state.runtime.managed.progress = st.progress;
+          }
+          drawSetup();
+          if (st.progress?.state !== "running") {
+            clearInterval(managedPollTimer);
+            managedPollTimer = null;
+            await refreshAll();
+          }
+        } catch { /* ignore transient poll */ }
+      }, 2000);
+    } else if (!running && managedPollTimer) {
+      clearInterval(managedPollTimer);
+      managedPollTimer = null;
+    }
+  }
+
   function drawSetup() {
     const rt = state.runtime;
     const box = $("setup-gpus");
+    const managedBox = $("setup-managed");
     const routeBox = $("setup-routing");
     box.textContent = "";
     if (!rt) {
@@ -373,18 +414,115 @@
     const anyUp = installs.some((i) => i.online);
     $("setup-health-pill").textContent = anyUp ? "ALL READY" : "NEEDS START";
     $("setup-health-pill").className = `pill ${anyUp ? "pill-ok" : "pill-warn"}`;
-    $("setup-health-note").textContent = `${installs.length} local ComfyUI install(s) discovered · OOM-isolated (oom_score_adj=700) · Loopback 127.0.0.1 only.`;
+    const studioOwnedCount = installs.filter((i) => i.studio_owned).length;
+    $("setup-health-note").textContent = `${studioOwnedCount} Studio-owned + ${installs.length - studioOwnedCount} external ComfyUI install(s) · OOM-isolated (oom_score_adj=700) · Loopback 127.0.0.1 only.`;
+
+    // Studio's Own Managed ComfyUI card (mirrors Studio V1 per-GPU self-contained ComfyUI)
+    const mg = rt.managed || {};
+    const prog = mg.progress || { state: "idle", step: 0, total_steps: 6, step_label: "", log: [] };
+    const isInstalling = prog.state === "running";
+    ensureManagedPoll(isInstalling);
+
+    if (managedBox) {
+      managedBox.textContent = "";
+      const hasCuda = installs.some((i) => i.id === "studio-comfy-cuda");
+      const hasRocm = installs.some((i) => i.id === "studio-comfy-rocm");
+      const hasCpu = installs.some((i) => i.id === "studio-comfy-cpu");
+      const head = document.createElement("div");
+      head.className = "row";
+      head.innerHTML = `
+        <div>
+          <strong>🛠 Studio's Own Managed ComfyUI (${mg.comfy_version || "v0.48.2"})</strong>
+          <div class="muted">Installs &amp; runs Studio's own isolated ComfyUI per GPU inside Studio's data folder (ports :3921 NVIDIA / :3925 AMD), auto-started with Studio V2.</div>
+        </div>
+        <span class="pill ${isInstalling ? "pill-warn" : studioOwnedCount ? "pill-ok" : ""}">${isInstalling ? `INSTALLING ${prog.step}/${prog.total_steps}` : studioOwnedCount ? `${studioOwnedCount} INSTALLED` : "NOT INSTALLED"}</span>
+      `;
+      managedBox.appendChild(head);
+
+      if (mg.base_dir) {
+        const pathEl = document.createElement("div");
+        pathEl.className = "mono";
+        pathEl.textContent = `Shared library: ${mg.base_dir}`;
+        managedBox.appendChild(pathEl);
+      }
+
+      if (mg.toolbox_models_dir) {
+        const shareRow = document.createElement("label");
+        shareRow.className = "row-start";
+        shareRow.style.cursor = "pointer";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = mg.share_toolbox_models !== false;
+        cb.onchange = async () => {
+          try {
+            await put("/api/runtime/managed/share-models", { enabled: cb.checked });
+            if (state.runtime?.managed) state.runtime.managed.share_toolbox_models = cb.checked;
+            setStatus(cb.checked ? "Linked ~/Toolbox/ComfyUI/models into Studio's ComfyUI (restart Studio ComfyUI to apply)." : "Unlinked ~/Toolbox/ComfyUI/models.");
+          } catch (e) { setStatus(e.message); }
+        };
+        const txt = document.createElement("span");
+        txt.innerHTML = `Share existing models from <code class="mono">${mg.toolbox_models_dir}</code> (zero disk duplication)`;
+        shareRow.append(cb, txt);
+        managedBox.appendChild(shareRow);
+      }
+
+      const btnRow = document.createElement("div");
+      btnRow.className = "row-start";
+      const makeInstallBtn = (backend, label, installed) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = installed ? "btn btn-sm" : "btn btn-accent btn-sm";
+        b.disabled = isInstalling;
+        b.textContent = installed ? `↻ Reinstall ${label}` : `⬇ Install ${label}`;
+        b.onclick = async () => {
+          b.disabled = true;
+          try {
+            await post("/api/runtime/managed/install", {
+              backend,
+              share_toolbox_models: mg.share_toolbox_models !== false,
+            });
+            await refreshAll();
+          } catch (e) {
+            setStatus("Managed ComfyUI install error: " + e.message);
+            b.disabled = false;
+          }
+        };
+        return b;
+      };
+      btnRow.append(
+        makeInstallBtn("rocm", "AMD ROCm (:3925)", hasRocm),
+        makeInstallBtn("cuda", "NVIDIA CUDA (:3921)", hasCuda),
+        makeInstallBtn("cpu", "CPU (:3920)", hasCpu),
+      );
+      managedBox.appendChild(btnRow);
+
+      if (prog.state && prog.state !== "idle") {
+        const statusEl = document.createElement("div");
+        statusEl.className = "mono";
+        statusEl.textContent = `${prog.step_label || prog.state}`;
+        managedBox.appendChild(statusEl);
+        if (prog.log && prog.log.length) {
+          const pre = document.createElement("pre");
+          pre.className = "mono";
+          pre.style.cssText = "margin:0;padding:8px 10px;max-height:140px;overflow:auto;background:rgba(0,0,0,0.35);border:1px solid var(--border);border-radius:8px;font-size:11px;white-space:pre-wrap;";
+          pre.textContent = prog.log.slice(-20).join("\n");
+          managedBox.appendChild(pre);
+          pre.scrollTop = pre.scrollHeight;
+        }
+      }
+    }
 
     for (const inst of installs) {
       const card = document.createElement("div");
       card.className = `card ${inst.backend === "amd" ? "gpu-card-amd" : "gpu-card-nvidia"}`;
+      const gpuLabel = inst.backend === "amd" ? "🔴 AMD 16 GB" : inst.backend === "cpu" ? "🖥 CPU" : "🟢 NVIDIA 8 GB";
       card.innerHTML = `
         <div class="row">
-          <strong>${inst.backend === "amd" ? "🔴 AMD 16 GB" : "🟢 NVIDIA 8 GB"} — ${inst.name}</strong>
+          <strong>${gpuLabel} — ${inst.name}</strong>
           <span class="pill ${inst.online ? "pill-ok" : "pill-warn"}">${inst.online ? `ONLINE :${inst.default_port}` : `STOPPED :${inst.default_port}`}</span>
         </div>
         <div class="mono">${inst.root_dir}</div>
-        <div class="mono">${inst.comfy_version ? `ComfyUI v${inst.comfy_version}` : "Not responding"}${inst.managed_by_studio ? " · Studio-managed" : inst.online ? " · External process" : ""}</div>
+        <div class="mono">${inst.studio_owned ? "★ Studio-owned · " : ""}${inst.comfy_version ? `ComfyUI v${inst.comfy_version}` : "Not responding"}${inst.managed_by_studio ? " · Running under Studio" : inst.online ? " · External process" : ""}</div>
       `;
       const row = document.createElement("div");
       row.className = "row-start";
@@ -487,7 +625,7 @@
       const info = document.createElement("div");
       info.innerHTML = `<strong>${d.file_name}</strong> <span class="mono">${fmtBytes(d.size_bytes)}</span>`;
       const kindSel = document.createElement("select");
-      for (const k of ["checkpoint", "lora", "vae", "control_net", "clip"]) {
+      for (const k of ["checkpoint", "diffusion_model", "lora", "vae", "text_encoder", "control_net", "clip", "upscaler"]) {
         const o = document.createElement("option"); o.value = k; o.textContent = k; kindSel.appendChild(o);
       }
       kindSel.value = d.guessed_kind;

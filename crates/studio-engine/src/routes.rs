@@ -15,14 +15,24 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use chrono::Utc;
 use comfy_blinds::{apply_blind_values, extract_blind_controls, inject_hands_into_html, save_input_picture};
-use engine_runtime::{JobRouting, discover_comfy_installs, resolve_comfy_url_for_job};
-use model_vault::{ModelKind, free_disk_bytes, import_from_downloads, is_nsfw_model, scan_comfy_models, scan_downloads_safetensors};
+use engine_runtime::{
+    GpuBackend, JobRouting, ManagedComfyConfig, default_toolbox_models_dir,
+    discover_all_comfy_installs, managed_base_dir, managed_models_dir, resolve_comfy_url_for_job,
+    sync_managed_base_and_paths,
+};
+use model_vault::{
+    ModelKind, free_disk_bytes, import_from_downloads, is_nsfw_model, scan_comfy_models,
+    scan_downloads_safetensors, scan_models_dir,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use workflow_architect::{import_workflow_bytes, list_workflows, parse_workflow_json};
 
-use crate::{StudioState, check_key, default_comfy_roots, fetch_comfy_checkpoints, run_desk_render};
+use crate::{
+    StudioState, check_key, default_comfy_roots, fetch_comfy_checkpoints,
+    fetch_comfy_diffusion_models, run_desk_render,
+};
 
 const MAX_UPLOAD_BYTES: usize = 24 * 1024 * 1024;
 
@@ -45,6 +55,9 @@ pub fn attach(router: Router<Arc<StudioState>>) -> Router<Arc<StudioState>> {
     router
         .route("/api/runtime", get(runtime_info))
         .route("/api/runtime/routing", axum::routing::put(save_routing))
+        .route("/api/runtime/managed/status", get(managed_status))
+        .route("/api/runtime/managed/install", post(install_managed_comfy))
+        .route("/api/runtime/managed/share-models", axum::routing::put(set_share_toolbox_models))
         .route("/api/runtime/{id}/start", post(start_comfy))
         .route("/api/runtime/{id}/stop", post(stop_comfy))
         .route("/api/models", get(local_models_info))
@@ -109,15 +122,24 @@ async fn runtime_info(
     State(st): State<Arc<StudioState>>,
 ) -> Result<Json<Value>, StatusCode> {
     check_key(&headers, &st.expected_key)?;
-    let installs = discover_comfy_installs(&default_comfy_roots());
+    let installs = discover_all_comfy_installs(&st.foundation.data_dir, &default_comfy_roots());
     let routing = JobRouting::load(&st.foundation.data_dir);
-    let active_url = resolve_comfy_url_for_job(&installs, &routing, "image", &st.comfy_url);
-    let live_checkpoints = fetch_comfy_checkpoints(&st.http, &active_url).await;
+    let mut active_url = resolve_comfy_url_for_job(&installs, &routing, "image", &st.comfy_url);
 
     let mut out = Vec::new();
+    let mut first_online_url: Option<String> = None;
+    let mut active_is_online = false;
     for inst in &installs {
         let url = format!("http://127.0.0.1:{}", inst.default_port);
         let (online, comfy_version) = probe_comfy_version(&st.http, &url).await;
+        if online {
+            if url == active_url {
+                active_is_online = true;
+            }
+            if first_online_url.is_none() {
+                first_online_url = Some(url.clone());
+            }
+        }
         out.push(json!({
             "id": inst.id,
             "name": inst.name,
@@ -127,16 +149,111 @@ async fn runtime_info(
             "url": url,
             "online": online,
             "comfy_version": comfy_version,
+            "studio_owned": inst.studio_owned,
             "managed_by_studio": st.supervisor.is_managed_running(&inst.id),
         }));
     }
+    if !active_is_online && let Some(up) = first_online_url {
+        active_url = up;
+    }
+    let live_checkpoints = fetch_comfy_checkpoints(&st.http, &active_url).await;
+    let live_diffusion_models = fetch_comfy_diffusion_models(&st.http, &active_url).await;
+    let managed_cfg = ManagedComfyConfig::load(&st.foundation.data_dir);
+    let gpus = gpu_lease::discover_local_gpus();
     Ok(Json(json!({
         "contract": engine_runtime::CONTRACT,
         "active_comfy_url": active_url,
         "live_checkpoints": live_checkpoints,
+        "live_diffusion_models": live_diffusion_models,
         "routing": routing,
         "installs": out,
+        "managed": {
+            "comfy_version": engine_runtime::COMFYUI_VERSION,
+            "base_dir": managed_base_dir(&st.foundation.data_dir),
+            "share_toolbox_models": managed_cfg.share_toolbox_models,
+            "toolbox_models_dir": default_toolbox_models_dir(),
+            "progress": st.installer.snapshot(),
+            "gpus": gpus,
+        },
     })))
+}
+
+async fn managed_status(
+    headers: HeaderMap,
+    State(st): State<Arc<StudioState>>,
+) -> Result<Json<Value>, StatusCode> {
+    check_key(&headers, &st.expected_key)?;
+    let cfg = ManagedComfyConfig::load(&st.foundation.data_dir);
+    Ok(Json(json!({
+        "comfy_version": engine_runtime::COMFYUI_VERSION,
+        "base_dir": managed_base_dir(&st.foundation.data_dir),
+        "share_toolbox_models": cfg.share_toolbox_models,
+        "toolbox_models_dir": default_toolbox_models_dir(),
+        "progress": st.installer.snapshot(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct InstallManagedReq {
+    backend: String,
+    #[serde(default = "default_true_bool")]
+    share_toolbox_models: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+async fn install_managed_comfy(
+    headers: HeaderMap,
+    State(st): State<Arc<StudioState>>,
+    Json(req): Json<InstallManagedReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_key(&headers, &st.expected_key)
+        .map_err(|s| (s, Json(json!({ "error": "unauthorized" }))))?;
+    let backend = match req.backend.trim().to_ascii_lowercase().as_str() {
+        "cuda" | "nvidia" => GpuBackend::Nvidia,
+        "rocm" | "amd" => GpuBackend::Amd,
+        "cpu" => GpuBackend::Cpu,
+        other => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Unknown backend '{other}' (expected cuda, rocm, or cpu).") })),
+            ));
+        }
+    };
+    st.installer
+        .start_install(
+            st.foundation.data_dir.clone(),
+            backend,
+            req.share_toolbox_models,
+            Arc::clone(&st.supervisor),
+        )
+        .map_err(|e| (StatusCode::CONFLICT, Json(json!({ "error": e }))))?;
+    Ok(Json(json!({
+        "ok": true,
+        "progress": st.installer.snapshot(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct ShareModelsReq {
+    enabled: bool,
+}
+
+async fn set_share_toolbox_models(
+    headers: HeaderMap,
+    State(st): State<Arc<StudioState>>,
+    Json(req): Json<ShareModelsReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_key(&headers, &st.expected_key)
+        .map_err(|s| (s, Json(json!({ "error": "unauthorized" }))))?;
+    let mut cfg = ManagedComfyConfig::load(&st.foundation.data_dir);
+    cfg.share_toolbox_models = req.enabled;
+    cfg.save(&st.foundation.data_dir)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+    let _ = sync_managed_base_and_paths(&st.foundation.data_dir, req.enabled);
+    Ok(Json(json!({ "ok": true, "share_toolbox_models": req.enabled })))
 }
 
 async fn save_routing(
@@ -159,7 +276,7 @@ async fn start_comfy(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_key(&headers, &st.expected_key)
         .map_err(|s| (s, Json(json!({ "error": "unauthorized" }))))?;
-    let installs = discover_comfy_installs(&default_comfy_roots());
+    let installs = discover_all_comfy_installs(&st.foundation.data_dir, &default_comfy_roots());
     let Some(inst) = installs.into_iter().find(|i| i.id == id) else {
         return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "ComfyUI install not found." }))));
     };
@@ -186,16 +303,37 @@ async fn local_models_info(
     State(st): State<Arc<StudioState>>,
 ) -> Result<Json<Value>, StatusCode> {
     check_key(&headers, &st.expected_key)?;
-    let installs = discover_comfy_installs(&default_comfy_roots());
+    let installs = discover_all_comfy_installs(&st.foundation.data_dir, &default_comfy_roots());
     let mut files = Vec::new();
     let mut seen_names = HashSet::new();
-    for inst in &installs {
-        for m in scan_comfy_models(&inst.root_dir) {
+    let managed_models = managed_models_dir(&st.foundation.data_dir);
+    if managed_models.is_dir() {
+        for m in scan_models_dir(&managed_models) {
             if seen_names.insert(format!("{:?}:{}", m.kind, m.name)) {
                 files.push(m);
             }
         }
     }
+    for inst in &installs {
+        let dir = inst
+            .base_dir
+            .as_ref()
+            .map(|b| b.join("models"))
+            .unwrap_or_else(|| inst.root_dir.join("models"));
+        for m in scan_models_dir(&dir) {
+            if seen_names.insert(format!("{:?}:{}", m.kind, m.name)) {
+                files.push(m);
+            }
+        }
+    }
+    if let Some(tb) = default_toolbox_models_dir() {
+        for m in scan_models_dir(&tb) {
+            if seen_names.insert(format!("{:?}:{}", m.kind, m.name)) {
+                files.push(m);
+            }
+        }
+    }
+    files.sort_by_key(|m| m.name.to_lowercase());
     let dl_dir = std::env::var_os("HOME")
         .map(|h| PathBuf::from(h).join("Downloads"))
         .unwrap_or_else(|| PathBuf::from("Downloads"));
@@ -227,7 +365,7 @@ async fn import_local_model(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_key(&headers, &st.expected_key)
         .map_err(|s| (s, Json(json!({ "error": "unauthorized" }))))?;
-    let installs = discover_comfy_installs(&default_comfy_roots());
+    let installs = discover_all_comfy_installs(&st.foundation.data_dir, &default_comfy_roots());
     let routing = JobRouting::load(&st.foundation.data_dir);
     let target = installs
         .iter()
@@ -242,7 +380,10 @@ async fn import_local_model(
     let dl_dir = std::env::var_os("HOME")
         .map(|h| PathBuf::from(h).join("Downloads"))
         .unwrap_or_else(|| PathBuf::from("Downloads"));
-    let root = target.root_dir.clone();
+    let root = target
+        .base_dir
+        .clone()
+        .unwrap_or_else(|| target.root_dir.clone());
     let fname = req.file_name;
     let kind = req.kind;
     let dest = tokio::task::spawn_blocking(move || import_from_downloads(&dl_dir, &fname, &root, kind))
@@ -303,12 +444,23 @@ async fn get_workflows(
     State(st): State<Arc<StudioState>>,
 ) -> Result<Json<Value>, StatusCode> {
     check_key(&headers, &st.expected_key)?;
-    let installs = discover_comfy_installs(&default_comfy_roots());
+    let installs = discover_all_comfy_installs(&st.foundation.data_dir, &default_comfy_roots());
     let mut installed_names = HashSet::new();
     let mut sources = vec![
         (starter_workflows_dir(), false, true),
         (copies_dir(&st), true, false),
     ];
+    let managed_models = managed_models_dir(&st.foundation.data_dir);
+    if managed_models.is_dir() {
+        for m in scan_models_dir(&managed_models) {
+            installed_names.insert(m.name);
+        }
+        sources.push((
+            managed_base_dir(&st.foundation.data_dir).join("user/default/workflows"),
+            false,
+            true,
+        ));
+    }
     for inst in &installs {
         for m in scan_comfy_models(&inst.root_dir) {
             installed_names.insert(m.name);
@@ -481,10 +633,10 @@ async fn upload_input_picture(
     if bytes.len() > MAX_UPLOAD_BYTES {
         return Err((StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": "Picture exceeds 24 MB." }))));
     }
-    let installs = discover_comfy_installs(&default_comfy_roots());
+    let installs = discover_all_comfy_installs(&st.foundation.data_dir, &default_comfy_roots());
     let root = installs
         .first()
-        .map(|i| i.root_dir.clone())
+        .map(|i| i.base_dir.clone().unwrap_or_else(|| i.root_dir.clone()))
         .unwrap_or_else(|| st.foundation.data_dir.clone());
     let (file_name, path) = save_input_picture(&root, &req.name, &bytes)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
@@ -653,9 +805,18 @@ async fn comfy_door_subpath(
 }
 
 async fn proxy_comfy(st: &StudioState, subpath: &str, req: Request) -> Response {
-    let installs = discover_comfy_installs(&default_comfy_roots());
+    let installs = discover_all_comfy_installs(&st.foundation.data_dir, &default_comfy_roots());
     let routing = JobRouting::load(&st.foundation.data_dir);
-    let base = resolve_comfy_url_for_job(&installs, &routing, "image", &st.comfy_url);
+    let mut base = resolve_comfy_url_for_job(&installs, &routing, "image", &st.comfy_url);
+    if !probe_comfy_version(&st.http, &base).await.0 {
+        for inst in &installs {
+            let cand = format!("http://127.0.0.1:{}", inst.default_port);
+            if cand != base && probe_comfy_version(&st.http, &cand).await.0 {
+                base = cand;
+                break;
+            }
+        }
+    }
     let method = req.method().clone();
     let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
     let target = format!("{}/{}{query}", base.trim_end_matches('/'), subpath.trim_start_matches('/'));

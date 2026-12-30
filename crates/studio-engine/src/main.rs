@@ -47,6 +47,7 @@ pub(crate) struct StudioState {
     pub(crate) http: reqwest::Client,
     pub(crate) foundation: StudioFoundation,
     pub(crate) supervisor: Arc<engine_runtime::RuntimeSupervisor>,
+    pub(crate) installer: Arc<engine_runtime::ManagedInstaller>,
     pub(crate) stop_flag: Arc<AtomicBool>,
     pub(crate) shutdown: Arc<tokio::sync::Notify>,
 }
@@ -614,6 +615,23 @@ pub(crate) async fn fetch_comfy_checkpoints(client: &reqwest::Client, comfy_url:
     resp.json::<Vec<String>>().await.unwrap_or_default()
 }
 
+pub(crate) async fn fetch_comfy_diffusion_models(client: &reqwest::Client, comfy_url: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for folder in ["diffusion_models", "unet"] {
+        let url = format!("{}/models/{folder}", comfy_url.trim_end_matches('/'));
+        if let Ok(resp) = client.get(&url).timeout(Duration::from_secs(3)).send().await
+            && let Ok(list) = resp.json::<Vec<String>>().await
+        {
+            for item in list {
+                if !out.contains(&item) {
+                    out.push(item);
+                }
+            }
+        }
+    }
+    out
+}
+
 async fn health(
     headers: HeaderMap,
     State(st): State<Arc<StudioState>>,
@@ -801,7 +819,10 @@ pub(crate) async fn run_desk_render(
     req: routes::DeskMakeReq,
 ) -> Result<routes::SavedRender, String> {
     st.stop_flag.store(false, Ordering::SeqCst);
-    let installs = engine_runtime::discover_comfy_installs(&default_comfy_roots());
+    let installs = engine_runtime::discover_all_comfy_installs(
+        &st.foundation.data_dir,
+        &default_comfy_roots(),
+    );
     let routing = engine_runtime::JobRouting::load(&st.foundation.data_dir);
     let target_url = engine_runtime::resolve_comfy_url_for_job(
         &installs,
@@ -998,9 +1019,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         http,
         foundation,
         supervisor,
+        installer: Arc::new(engine_runtime::ManagedInstaller::new()),
         stop_flag: Arc::new(AtomicBool::new(false)),
         shutdown: shutdown.clone(),
     });
+
+    // Auto-start any Studio-owned managed ComfyUI builds enabled in config.json.
+    {
+        let cfg = engine_runtime::ManagedComfyConfig::load(&state.foundation.data_dir);
+        let routing = engine_runtime::JobRouting::load(&state.foundation.data_dir);
+        let managed_installs = engine_runtime::discover_managed_comfy_installs(&state.foundation.data_dir);
+        for inst in managed_installs {
+            if cfg.auto_start_ids.contains(&inst.id) {
+                let _ = state.supervisor.start(&inst, routing.idle_stop_minutes);
+            }
+        }
+    }
 
     let app = build_studio_router(state.clone());
 
@@ -1054,6 +1088,7 @@ mod tests {
             http: reqwest::Client::new(),
             foundation,
             supervisor: Arc::new(engine_runtime::RuntimeSupervisor::new()),
+            installer: Arc::new(engine_runtime::ManagedInstaller::new()),
             stop_flag: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(tokio::sync::Notify::new()),
         });

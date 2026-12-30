@@ -16,10 +16,15 @@ pub const CONTRACT: &str = "studio.models/v1";
 #[serde(rename_all = "snake_case")]
 pub enum ModelKind {
     Checkpoint,
+    DiffusionModel,
     Lora,
     Vae,
+    TextEncoder,
     ControlNet,
     Clip,
+    Upscaler,
+    AudioEncoder,
+    Embedding,
     Other,
 }
 
@@ -27,10 +32,15 @@ impl ModelKind {
     pub fn subdir(self) -> &'static str {
         match self {
             ModelKind::Checkpoint | ModelKind::Other => "checkpoints",
+            ModelKind::DiffusionModel => "diffusion_models",
             ModelKind::Lora => "loras",
             ModelKind::Vae => "vae",
+            ModelKind::TextEncoder => "text_encoders",
             ModelKind::ControlNet => "controlnet",
             ModelKind::Clip => "clip",
+            ModelKind::Upscaler => "upscale_models",
+            ModelKind::AudioEncoder => "audio_encoders",
+            ModelKind::Embedding => "embeddings",
         }
     }
 
@@ -42,8 +52,12 @@ impl ModelKind {
             ModelKind::Vae
         } else if l.contains("control") || l.contains("canny") || l.contains("depth") {
             ModelKind::ControlNet
-        } else if l.contains("clip") || l.contains("t5xxl") || l.contains("umt5") {
-            ModelKind::Clip
+        } else if l.contains("upscale") || l.contains("esrgan") {
+            ModelKind::Upscaler
+        } else if l.contains("clip") || l.contains("t5xxl") || l.contains("umt5") || l.contains("qwen") {
+            ModelKind::TextEncoder
+        } else if l.contains("flux") || l.contains("krea") || l.contains("acestep") || l.contains("unet") || l.contains("wan") {
+            ModelKind::DiffusionModel
         } else {
             ModelKind::Checkpoint
         }
@@ -90,48 +104,76 @@ pub fn estimate_vram_fit(file_size_bytes: u64, gpu_vram_mib: u64) -> VramFit {
     }
 }
 
-/// Scans `<comfy_root>/models/<subdir>` for `.safetensors`, `.ckpt`, and `.gguf` files.
-pub fn scan_comfy_models(comfy_root: &Path) -> Vec<LocalModelFile> {
+fn collect_model_files(base: &Path, dir: &Path, kind: ModelKind, depth: u8, out: &mut Vec<LocalModelFile>) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_model_files(base, &p, kind, depth + 1, out);
+            continue;
+        }
+        if !p.is_file() {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(ext.as_str(), "safetensors" | "ckpt" | "gguf" | "pt" | "pth") {
+            continue;
+        }
+        let size_bytes = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        let rel = p
+            .strip_prefix(base)
+            .ok()
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|| entry.file_name().to_string_lossy().to_string());
+        out.push(LocalModelFile {
+            name: rel,
+            kind,
+            path: p,
+            size_bytes,
+            fit_16gb: estimate_vram_fit(size_bytes, 16_384),
+            fit_8gb: estimate_vram_fit(size_bytes, 8_192),
+        });
+    }
+}
+
+/// Scans a ComfyUI `models/` directory across all standard model folders.
+pub fn scan_models_dir(models_dir: &Path) -> Vec<LocalModelFile> {
     let subdirs = [
         ("checkpoints", ModelKind::Checkpoint),
+        ("diffusion_models", ModelKind::DiffusionModel),
+        ("unet", ModelKind::DiffusionModel),
         ("loras", ModelKind::Lora),
         ("vae", ModelKind::Vae),
-        ("controlnet", ModelKind::ControlNet),
+        ("text_encoders", ModelKind::TextEncoder),
         ("clip", ModelKind::Clip),
+        ("controlnet", ModelKind::ControlNet),
+        ("upscale_models", ModelKind::Upscaler),
+        ("audio_encoders", ModelKind::AudioEncoder),
+        ("embeddings", ModelKind::Embedding),
     ];
     let mut out = Vec::new();
     for (sub, kind) in subdirs {
-        let dir = comfy_root.join("models").join(sub);
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if !p.is_file() {
-                continue;
-            }
-            let ext = p
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if !matches!(ext.as_str(), "safetensors" | "ckpt" | "gguf" | "pt" | "pth") {
-                continue;
-            }
-            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            let name = entry.file_name().to_string_lossy().to_string();
-            out.push(LocalModelFile {
-                name,
-                kind,
-                path: p,
-                size_bytes,
-                fit_16gb: estimate_vram_fit(size_bytes, 16_384),
-                fit_8gb: estimate_vram_fit(size_bytes, 8_192),
-            });
+        let dir = models_dir.join(sub);
+        if dir.is_dir() {
+            collect_model_files(&dir, &dir, kind, 0, &mut out);
         }
     }
     out.sort_by_key(|m| m.name.to_lowercase());
     out
+}
+
+/// Scans `<comfy_root>/models/<subdir>` for `.safetensors`, `.ckpt`, `.gguf`, `.pt`, and `.pth` files.
+pub fn scan_comfy_models(comfy_root: &Path) -> Vec<LocalModelFile> {
+    scan_models_dir(&comfy_root.join("models"))
 }
 
 /// Lists `.safetensors` files in `downloads_dir` for one-click safe import (`REQ-035`).

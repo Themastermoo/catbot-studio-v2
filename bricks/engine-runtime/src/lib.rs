@@ -5,6 +5,8 @@
 //! Linux OOM isolation (`oom_score_adj = 700`), persists per-job GPU routing, and enforces
 //! idle auto-stop (`REQ-001..003`, `REQ-047`).
 
+pub mod managed;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -13,6 +15,12 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use managed::{
+    COMFYUI_VERSION, InstallProgress, ManagedComfyConfig, ManagedInstaller,
+    default_toolbox_models_dir, discover_managed_comfy_installs, managed_base_dir,
+    managed_models_dir, managed_root, sync_managed_base_and_paths,
+};
 
 pub const CONTRACT: &str = "studio.runtime/v1";
 pub const DEFAULT_IDLE_STOP_MINUTES: u64 = 15;
@@ -35,6 +43,20 @@ pub struct ComfyInstall {
     pub main_py: PathBuf,
     pub backend: GpuBackend,
     pub default_port: u16,
+    #[serde(default)]
+    pub studio_owned: bool,
+    #[serde(default)]
+    pub base_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub temp_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub database_url: Option<String>,
+    #[serde(default)]
+    pub extra_model_paths: Option<PathBuf>,
+    #[serde(default)]
+    pub env_vars: Vec<(String, String)>,
+    #[serde(default)]
+    pub extra_args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +171,11 @@ pub fn discover_comfy_installs(roots: &[PathBuf]) -> Vec<ComfyInstall> {
             }
             let (backend, default_port) = classify_backend(&name);
             let id = name.to_ascii_lowercase().replace(' ', "-");
+            let env_vars = match backend {
+                GpuBackend::Nvidia => vec![("CUDA_VISIBLE_DEVICES".into(), "0".into())],
+                GpuBackend::Amd => vec![("HIP_VISIBLE_DEVICES".into(), "0".into())],
+                _ => Vec::new(),
+            };
             found.push(ComfyInstall {
                 id,
                 name,
@@ -157,11 +184,25 @@ pub fn discover_comfy_installs(roots: &[PathBuf]) -> Vec<ComfyInstall> {
                 root_dir: canon,
                 backend,
                 default_port,
+                studio_owned: false,
+                base_dir: None,
+                temp_dir: None,
+                database_url: None,
+                extra_model_paths: None,
+                env_vars,
+                extra_args: Vec::new(),
             });
         }
     }
     found.sort_by_key(|i| i.default_port);
     found
+}
+
+/// Discovers Studio's own managed ComfyUI builds first, followed by external ComfyUI installs.
+pub fn discover_all_comfy_installs(data_dir: &Path, external_roots: &[PathBuf]) -> Vec<ComfyInstall> {
+    let mut out = discover_managed_comfy_installs(data_dir);
+    out.extend(discover_comfy_installs(external_roots));
+    out
 }
 
 /// Builds a loopback-only launch specification with high `oom_score_adj` so Linux kills ComfyUI
@@ -176,19 +217,39 @@ pub fn build_launch_spec(
             install.root_dir.display().to_string(),
         ));
     }
+    let mut args = vec![
+        install.main_py.to_string_lossy().to_string(),
+        "--listen".into(),
+        "127.0.0.1".into(),
+        "--port".into(),
+        port.to_string(),
+        "--disable-auto-launch".into(),
+        "--disable-pinned-memory".into(),
+    ];
+    if let Some(ref base) = install.base_dir {
+        args.push("--base-directory".into());
+        args.push(base.to_string_lossy().to_string());
+    }
+    if let Some(ref temp) = install.temp_dir {
+        args.push("--temp-directory".into());
+        args.push(temp.to_string_lossy().to_string());
+    }
+    if let Some(ref db) = install.database_url {
+        args.push("--database-url".into());
+        args.push(db.clone());
+    }
+    if let Some(ref yaml) = install.extra_model_paths
+        && yaml.is_file()
+    {
+        args.push("--extra-model-paths-config".into());
+        args.push(yaml.to_string_lossy().to_string());
+    }
+    args.extend(install.extra_args.iter().cloned());
     Ok(RuntimeLaunchSpec {
         install_id: install.id.clone(),
         listen_host: "127.0.0.1".into(),
         port,
-        args: vec![
-            install.main_py.to_string_lossy().to_string(),
-            "--listen".into(),
-            "127.0.0.1".into(),
-            "--port".into(),
-            port.to_string(),
-            "--disable-auto-launch".into(),
-            "--disable-pinned-memory".into(),
-        ],
+        args,
         oom_score_adj: 700,
         idle_stop_minutes,
     })
@@ -244,12 +305,19 @@ impl RuntimeSupervisor {
             entry.last_used = Instant::now();
             return Ok(entry.port);
         }
-        let child = Command::new(&install.python_bin)
-            .args(&spec.args)
+        if let Some(ref temp) = install.temp_dir {
+            let _ = std::fs::create_dir_all(temp);
+        }
+        let mut cmd = Command::new(&install.python_bin);
+        cmd.args(&spec.args)
             .current_dir(&install.root_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        for (k, v) in &install.env_vars {
+            cmd.env(k, v);
+        }
+        let child = cmd
             .spawn()
             .map_err(|e| RuntimeError::SpawnFailed(install.id.clone(), e.to_string()))?;
 

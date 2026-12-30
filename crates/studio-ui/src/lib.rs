@@ -114,7 +114,7 @@ pub fn render_desk_html(
           <div class="blind-scroll">
             <div class="row">
               <div class="field grow"><label for="desk-wf">Workflow</label><select id="desk-wf"></select></div>
-              <div class="field grow"><label for="desk-ckpt">Checkpoint</label><select id="desk-ckpt"></select></div>
+              <div class="field grow"><label for="desk-ckpt">Model</label><select id="desk-ckpt"></select></div>
             </div>
             <div class="field">
               <label for="desk-prompt">Prompt</label>
@@ -229,6 +229,7 @@ pub fn render_desk_html(
         <div class="row"><strong>⚡ Dual-GPU ComfyUI Runtime Health</strong><span id="setup-health-pill" class="pill">CHECKING…</span></div>
         <div id="setup-health-note" class="mono"></div>
       </div>
+      <div id="setup-managed" class="card stack"></div>
       <div id="setup-gpus" class="gpu-grid"></div>
       <div class="card">
         <div class="row">
