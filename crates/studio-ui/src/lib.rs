@@ -175,32 +175,136 @@ pub fn render_desk_html(
 
     <!-- Room 3: Sound & Rap Battle -->
     <section id="room-sound" class="room-view" hidden>
-      <div class="card">
+      <div class="card stack">
         <div class="row">
-          <div><strong>🎵 Sound Studio &amp; Rap Battle</strong><div class="muted">Bar-aligned two-voice battle with ComfyUI Audio or VoiceStudio voices (`REQ-041..046`).</div></div>
-          <button type="button" id="btn-battle-start" class="btn btn-accent">▶ Start Rap Battle</button>
+          <div>
+            <strong>🎵 Sound Studio &amp; Rap Battle Customization</strong>
+            <div class="muted">Swap the Producer AI, each rapper's Writer AI, Voice Source (ComfyUI Audio vs VoiceStudio), Voice Generator Model, beat &amp; bar rules.</div>
+          </div>
+          <div class="row-start">
+            <button type="button" id="btn-battle-save" class="btn btn-sm">💾 Save Setup</button>
+            <button type="button" id="btn-battle-start" class="btn btn-accent">▶ Start Rap Battle</button>
+          </div>
         </div>
-        <div class="field"><label for="battle-theme">Battle Topic / Theme</label><input id="battle-theme" type="text" value="Local Dual-GPU vs The Cloud" /></div>
+
+        <div class="battle-top-grid">
+          <div class="field">
+            <label for="battle-theme">Battle Topic / Theme</label>
+            <input id="battle-theme" type="text" value="Local Dual-GPU vs The Cloud" />
+          </div>
+          <div class="field">
+            <label for="battle-producer-ai">Producer AI (Orchestrator)</label>
+            <select id="battle-producer-ai"></select>
+          </div>
+          <div class="field">
+            <label for="battle-beat-model">Shared Beat Model</label>
+            <select id="battle-beat-model"></select>
+          </div>
+        </div>
+
+        <div class="battle-settings-grid">
+          <div class="field">
+            <label for="battle-rounds">Rounds (Verses Each)</label>
+            <select id="battle-rounds">
+              <option value="1">1 verse each</option>
+              <option value="2">2 verses each</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="battle-bars">Bars per Verse</label>
+            <select id="battle-bars">
+              <option value="8">8 bars</option>
+              <option value="12" selected>12 bars (Benchmark)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="battle-bpm">Tempo (BPM)</label>
+            <input id="battle-bpm" type="number" min="70" max="140" value="92" />
+          </div>
+          <div class="field">
+            <label for="battle-key">Musical Key</label>
+            <select id="battle-key">
+              <option value="C minor">C minor</option>
+              <option value="F minor">F minor</option>
+              <option value="G minor">G minor</option>
+              <option value="A minor">A minor</option>
+              <option value="D minor">D minor</option>
+              <option value="E minor">E minor</option>
+              <option value="Auto">Auto (Producer decides)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="battle-top-grid" style="grid-template-columns:minmax(0,1.2fr) minmax(0,1fr)">
+          <div class="field">
+            <label for="battle-style-tags">Beat &amp; Instrumental Style Tags</label>
+            <input id="battle-style-tags" type="text" value="dark boom bap, heavy 808s, vinyl crackle, gritty hip-hop drums, synth bass" />
+          </div>
+          <div class="field">
+            <label for="battle-roast-notes">Roast Dossier / Target Facts (optional)</label>
+            <input id="battle-roast-notes" type="text" placeholder="e.g. Ace runs out of VRAM on 8K; Duchess still writes in Vim…" />
+          </div>
+        </div>
+
         <div id="battle-warn" class="pill pill-warn" hidden>⚠ Both rappers share the same voice and will sound much alike.</div>
+
         <div class="battle-grid">
           <div class="card rapper-card" style="--seat:var(--identity-coral)">
-            <strong>Rapper A</strong>
-            <div class="field"><label>Name</label><input id="rap-name-a" type="text" value="MC Vulkan" /></div>
-            <div class="seg-switch">
-              <button type="button" class="active" data-voice-a="voice_studio">VoiceStudio</button>
-              <button type="button" data-voice-a="comfy_workflow">ComfyUI Audio</button>
+            <div class="row">
+              <strong>Rapper A</strong>
+              <select id="rap-preset-a" aria-label="Rapper A roster preset"></select>
             </div>
-            <div class="field"><label>Voice / Workflow</label><input id="rap-voice-a" type="text" value="Deep Studio A" /></div>
+            <div class="row">
+              <div class="field grow"><label for="rap-name-a">Name</label><input id="rap-name-a" type="text" value="Ace" /></div>
+              <div class="field" style="width:110px">
+                <label for="rap-gender-a">Voice Type</label>
+                <select id="rap-gender-a">
+                  <option value="male">Male</option>
+                  <option value="female">Female</option>
+                </select>
+              </div>
+            </div>
+            <div class="field"><label for="rap-ai-a">Writer AI Model</label><select id="rap-ai-a"></select></div>
+            <div class="field">
+              <label>Voice Source</label>
+              <div class="seg-switch">
+                <button type="button" data-voice-a="voice_studio">VoiceStudio</button>
+                <button type="button" class="active" data-voice-a="comfy_workflow">ComfyUI Audio</button>
+              </div>
+            </div>
+            <div class="field"><label for="rap-vmodel-a">Voice Generator Model</label><select id="rap-vmodel-a"></select></div>
+            <div class="field"><label for="rap-voice-a">Voice Profile / Delivery Tags</label><input id="rap-voice-a" type="text" value="gritty male rap vocal, confident boom-bap delivery" /></div>
+            <div class="field"><label for="rap-persona-a">Persona</label><input id="rap-persona-a" type="text" value="Cocky boom-bap veteran who brags about tight timing and heavyweight bars." /></div>
           </div>
+
           <div class="vs-badge">VS</div>
+
           <div class="card rapper-card" style="--seat:var(--identity-purple)">
-            <strong>Rapper B</strong>
-            <div class="field"><label>Name</label><input id="rap-name-b" type="text" value="MC Tensor" /></div>
-            <div class="seg-switch">
-              <button type="button" data-voice-b="voice_studio">VoiceStudio</button>
-              <button type="button" class="active" data-voice-b="comfy_workflow">ComfyUI Audio</button>
+            <div class="row">
+              <strong>Rapper B</strong>
+              <select id="rap-preset-b" aria-label="Rapper B roster preset"></select>
             </div>
-            <div class="field"><label>Voice / Workflow</label><input id="rap-voice-b" type="text" value="Sharp Flow B" /></div>
+            <div class="row">
+              <div class="field grow"><label for="rap-name-b">Name</label><input id="rap-name-b" type="text" value="Duchess" /></div>
+              <div class="field" style="width:110px">
+                <label for="rap-gender-b">Voice Type</label>
+                <select id="rap-gender-b">
+                  <option value="male">Male</option>
+                  <option value="female" selected>Female</option>
+                </select>
+              </div>
+            </div>
+            <div class="field"><label for="rap-ai-b">Writer AI Model</label><select id="rap-ai-b"></select></div>
+            <div class="field">
+              <label>Voice Source</label>
+              <div class="seg-switch">
+                <button type="button" data-voice-b="voice_studio">VoiceStudio</button>
+                <button type="button" class="active" data-voice-b="comfy_workflow">ComfyUI Audio</button>
+              </div>
+            </div>
+            <div class="field"><label for="rap-vmodel-b">Voice Generator Model</label><select id="rap-vmodel-b"></select></div>
+            <div class="field"><label for="rap-voice-b">Voice Profile / Delivery Tags</label><input id="rap-voice-b" type="text" value="sharp female rap vocal, punchy cadence, high clarity" /></div>
+            <div class="field"><label for="rap-persona-b">Persona</label><input id="rap-persona-b" type="text" value="Razor-sharp royal lyricist who dismantles sloppy punchlines with effortless poise." /></div>
           </div>
         </div>
       </div>

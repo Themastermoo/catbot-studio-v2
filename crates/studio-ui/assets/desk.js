@@ -34,10 +34,12 @@
     renders: [],
     selectedRender: 0,
     battles: [],
+    battleOptions: null,
+    battleLoaded: false,
     busy: false,
     producerNote: "Blinds closed · tell me what we're making or press Make it.",
     aspect: [1024, 1024],
-    voiceA: "voice_studio",
+    voiceA: "comfy_workflow",
     voiceB: "comfy_workflow",
   };
 
@@ -96,18 +98,24 @@
   }
 
   async function refreshAll() {
-    const [rt, md, wf, rn, bt] = await Promise.all([
+    const [rt, md, wf, rn, bt, bopt] = await Promise.all([
       api("/api/runtime").catch(() => null),
       api("/api/models").catch(() => null),
       api("/api/workflows").catch(() => ({ workflows: [] })),
       api("/api/renders").catch(() => ({ renders: [] })),
       api("/api/battles").catch(() => ({ battles: [] })),
+      api("/api/battles/options").catch(() => null),
     ]);
     state.runtime = rt;
     state.models = md;
     state.workflows = wf.workflows || [];
     state.renders = rn.renders || [];
     state.battles = bt.battles || [];
+    if (bopt) {
+      state.battleOptions = bopt;
+      populateBattleControls(!state.battleLoaded);
+      state.battleLoaded = true;
+    }
     if (!state.activeWorkflow && state.workflows.length) state.activeWorkflow = state.workflows[0];
 
     const anyUp = (rt?.installs || []).some((i) => i.online);
@@ -580,24 +588,208 @@
     };
   }
 
+  function fillSelect(el, items, currentValue) {
+    if (!el) return;
+    const prev = currentValue !== undefined ? currentValue : el.value;
+    el.textContent = "";
+    for (const item of items) {
+      const o = document.createElement("option");
+      if (typeof item === "string") {
+        o.value = item;
+        o.textContent = item;
+      } else {
+        o.value = item.id;
+        o.textContent = item.label || item.name || item.id;
+      }
+      el.appendChild(o);
+    }
+    if (prev && [...el.options].some((o) => o.value === prev)) {
+      el.value = prev;
+    }
+  }
+
+  function populateVoiceModelsForSeat(seat) {
+    const opt = state.battleOptions;
+    if (!opt) return;
+    const src = seat === "a" ? state.voiceA : state.voiceB;
+    const sel = $(seat === "a" ? "rap-vmodel-a" : "rap-vmodel-b");
+    const list = src === "voice_studio" ? (opt.voicestudio_models || []) : (opt.comfy_voice_models || []);
+    const savedVal = seat === "a" ? opt.setup?.rapper_a?.voice_model : opt.setup?.rapper_b?.voice_model;
+    const current = sel.value || savedVal;
+    fillSelect(sel, list, current);
+  }
+
+  function populateBattleControls(applySaved) {
+    const opt = state.battleOptions;
+    if (!opt) return;
+    const roster = opt.roster || [];
+    const aiList = opt.ai_models?.length ? opt.ai_models : ["qwen3-vl:4b-instruct"];
+    const beatList = opt.comfy_voice_models || [];
+    const setup = opt.setup || {};
+
+    const presetOpts = [
+      ...roster.map((r) => ({ id: r.id, label: `${r.name} (${r.gender})` })),
+      { id: "custom", label: "Custom Rapper" },
+    ];
+    fillSelect($("rap-preset-a"), presetOpts, applySaved ? (setup.rapper_a?.preset_id || "ace") : undefined);
+    fillSelect($("rap-preset-b"), presetOpts, applySaved ? (setup.rapper_b?.preset_id || "duchess") : undefined);
+    fillSelect($("battle-producer-ai"), aiList, applySaved ? setup.producer_model : undefined);
+    fillSelect($("rap-ai-a"), aiList, applySaved ? setup.rapper_a?.ai_model : undefined);
+    fillSelect($("rap-ai-b"), aiList, applySaved ? setup.rapper_b?.ai_model : undefined);
+    fillSelect($("battle-beat-model"), beatList, applySaved ? setup.beat_model : undefined);
+
+    if (applySaved && setup.rapper_a && setup.rapper_b) {
+      $("battle-theme").value = setup.theme || "Local Dual-GPU vs The Cloud";
+      $("battle-rounds").value = String(setup.rounds || 1);
+      $("battle-bars").value = String(setup.bars_per_verse || 12);
+      $("battle-bpm").value = String(setup.bpm || 92);
+      $("battle-key").value = setup.musical_key || "C minor";
+      $("battle-style-tags").value = setup.style_tags || "";
+      $("battle-roast-notes").value = setup.roast_notes || "";
+
+      $("rap-name-a").value = setup.rapper_a.name || "Ace";
+      $("rap-gender-a").value = setup.rapper_a.voice_gender || "male";
+      $("rap-voice-a").value = setup.rapper_a.voice_name || "";
+      $("rap-persona-a").value = setup.rapper_a.persona || "";
+      state.voiceA = setup.rapper_a.voice_source || "comfy_workflow";
+
+      $("rap-name-b").value = setup.rapper_b.name || "Duchess";
+      $("rap-gender-b").value = setup.rapper_b.voice_gender || "female";
+      $("rap-voice-b").value = setup.rapper_b.voice_name || "";
+      $("rap-persona-b").value = setup.rapper_b.persona || "";
+      state.voiceB = setup.rapper_b.voice_source || "comfy_workflow";
+
+      document.querySelectorAll("[data-voice-a]").forEach((x) => x.classList.toggle("active", x.dataset.voiceA === state.voiceA));
+      document.querySelectorAll("[data-voice-b]").forEach((x) => x.classList.toggle("active", x.dataset.voiceB === state.voiceB));
+    }
+
+    populateVoiceModelsForSeat("a");
+    populateVoiceModelsForSeat("b");
+    if (applySaved && setup.rapper_a?.voice_model && [...$("rap-vmodel-a").options].some((o) => o.value === setup.rapper_a.voice_model)) {
+      $("rap-vmodel-a").value = setup.rapper_a.voice_model;
+    }
+    if (applySaved && setup.rapper_b?.voice_model && [...$("rap-vmodel-b").options].some((o) => o.value === setup.rapper_b.voice_model)) {
+      $("rap-vmodel-b").value = setup.rapper_b.voice_model;
+    }
+  }
+
+  function applyRosterPreset(seat, presetId) {
+    const p = (state.battleOptions?.roster || []).find((r) => r.id === presetId);
+    if (!p) return;
+    $(seat === "a" ? "rap-name-a" : "rap-name-b").value = p.name;
+    $(seat === "a" ? "rap-gender-a" : "rap-gender-b").value = p.gender;
+    $(seat === "a" ? "rap-voice-a" : "rap-voice-b").value = p.vocal_style;
+    $(seat === "a" ? "rap-persona-a" : "rap-persona-b").value = p.persona;
+    drawSound();
+  }
+
+  function collectBattleSpec() {
+    return {
+      id: "setup",
+      theme: $("battle-theme").value.trim() || "Local Dual-GPU vs The Cloud",
+      producer_model: $("battle-producer-ai").value || "",
+      beat_model: $("battle-beat-model").value || "acestep_v1.5_xl_turbo_bf16.safetensors",
+      rounds: Number($("battle-rounds").value) || 1,
+      bars_per_verse: Number($("battle-bars").value) || 12,
+      bpm: Number($("battle-bpm").value) || 92,
+      musical_key: $("battle-key").value || "C minor",
+      style_tags: $("battle-style-tags").value.trim(),
+      roast_notes: $("battle-roast-notes").value.trim(),
+      rapper_a: {
+        preset_id: $("rap-preset-a").value || "custom",
+        name: $("rap-name-a").value.trim() || "Ace",
+        persona: $("rap-persona-a").value.trim(),
+        color: "coral",
+        ai_model: $("rap-ai-a").value || "",
+        voice_source: state.voiceA,
+        voice_model: $("rap-vmodel-a").value || "",
+        voice_gender: $("rap-gender-a").value || "male",
+        voice_name: $("rap-voice-a").value.trim(),
+      },
+      rapper_b: {
+        preset_id: $("rap-preset-b").value || "custom",
+        name: $("rap-name-b").value.trim() || "Duchess",
+        persona: $("rap-persona-b").value.trim(),
+        color: "purple",
+        ai_model: $("rap-ai-b").value || "",
+        voice_source: state.voiceB,
+        voice_model: $("rap-vmodel-b").value || "",
+        voice_gender: $("rap-gender-b").value || "female",
+        voice_name: $("rap-voice-b").value.trim(),
+      },
+    };
+  }
+
+  function computeBattleWarning(spec) {
+    const a = spec.rapper_a;
+    const b = spec.rapper_b;
+    if (
+      a.voice_source === b.voice_source &&
+      a.voice_model.toLowerCase() === b.voice_model.toLowerCase() &&
+      a.voice_name &&
+      a.voice_name.toLowerCase() === b.voice_name.toLowerCase()
+    ) {
+      return `⚠ ${a.name} and ${b.name} share the exact same voice profile and will sound much alike.`;
+    }
+    const isAce = (m) => /ace[-_]?step/i.test(m || "");
+    if (
+      a.voice_source === "comfy_workflow" &&
+      b.voice_source === "comfy_workflow" &&
+      isAce(a.voice_model) &&
+      isAce(b.voice_model) &&
+      a.voice_gender === b.voice_gender
+    ) {
+      const kind = a.voice_gender === "female" ? "woman's" : "man's";
+      return `⚠ ${a.name} and ${b.name} will sound much alike: ACE-Step has about one ${kind} rap voice. Pair Male vs Female, or switch one seat to VoiceStudio / a voice LoRA.`;
+    }
+    return "";
+  }
+
   function drawSound() {
-    const warn = $("battle-warn");
-    const same = state.voiceA === state.voiceB && $("rap-voice-a").value.trim().toLowerCase() === $("rap-voice-b").value.trim().toLowerCase();
-    warn.hidden = !same;
+    const spec = collectBattleSpec();
+    const warnEl = $("battle-warn");
+    const warnMsg = computeBattleWarning(spec);
+    warnEl.textContent = warnMsg;
+    warnEl.hidden = !warnMsg;
+
     const out = $("battle-output");
     out.textContent = "";
     if (!state.battles.length) {
-      out.innerHTML = `<div class="muted">Pick two rappers and press <b>Start Rap Battle</b> to generate bar-aligned verses on your local AI.</div>`;
+      out.innerHTML = `<div class="muted">Customize your Producer AI, Writer AIs, and Voice Generator Models above, then press <b>Start Rap Battle</b>.</div>`;
       return;
     }
     const latest = state.battles[0];
+    const sp = latest.spec || {};
+    const ra = sp.rapper_a || {};
+    const rb = sp.rapper_b || {};
     const card = document.createElement("div");
-    card.className = "card";
+    card.className = "card stack";
+    const hookHtml = (latest.hook && latest.hook.length)
+      ? `<div class="card" style="background:rgba(45,212,191,0.06);border-color:rgb(var(--c-glow)/0.3)"><div class="row"><strong>🎛 Shared Hook (Producer: ${sp.producer_model || "local"})</strong><span class="mono">${sp.bpm || 92} BPM · ${sp.musical_key || "C minor"} · Beat: ${sp.beat_model || "ACE-Step"}</span></div><div style="white-space:pre-wrap;margin-top:6px">${latest.hook.join("\n")}</div></div>`
+      : "";
     card.innerHTML = `
-      <div class="row"><strong>🎤 ${latest.spec.theme}</strong><span class="pill pill-ok">${latest.stage.toUpperCase()} · ${latest.spec.bpm} BPM</span></div>
+      <div class="row">
+        <strong>🎤 ${sp.theme || "Rap Battle"}</strong>
+        <div class="stage-pips">
+          <span class="stage-pip done">1. Session</span>
+          <span class="stage-pip done">2. Pass the Mic</span>
+          <span class="stage-pip ${latest.stage === "done" ? "done" : ""}">3. Voice Specs</span>
+          <span class="stage-pip ${latest.stage === "done" ? "done" : ""}">4. Ready</span>
+        </div>
+      </div>
+      ${latest.syllable_report ? `<div class="mono">${latest.syllable_report}</div>` : ""}
+      ${hookHtml}
       <div class="verses-grid">
-        <div class="card rapper-card" style="--seat:var(--identity-coral)"><strong>${latest.spec.rapper_a.name}</strong><div style="white-space:pre-wrap">${(latest.verse_a || []).join("\n")}</div></div>
-        <div class="card rapper-card" style="--seat:var(--identity-purple)"><strong>${latest.spec.rapper_b.name}</strong><div style="white-space:pre-wrap">${(latest.verse_b || []).join("\n")}</div></div>
+        <div class="card rapper-card" style="--seat:var(--identity-coral)">
+          <div class="row"><strong>${ra.name || "Rapper A"}</strong><span class="pill">${ra.ai_model || "local"}</span></div>
+          <div class="mono">Voice: ${ra.voice_source === "voice_studio" ? "VoiceStudio" : "ComfyUI"} · ${ra.voice_model || "ACE-Step"} (${ra.voice_gender || "male"})</div>
+          <div style="white-space:pre-wrap;margin-top:6px">${(latest.verse_a || []).join("\n")}</div>
+        </div>
+        <div class="card rapper-card" style="--seat:var(--identity-purple)">
+          <div class="row"><strong>${rb.name || "Rapper B"}</strong><span class="pill">${rb.ai_model || "local"}</span></div>
+          <div class="mono">Voice: ${rb.voice_source === "voice_studio" ? "VoiceStudio" : "ComfyUI"} · ${rb.voice_model || "ACE-Step"} (${rb.voice_gender || "female"})</div>
+          <div style="white-space:pre-wrap;margin-top:6px">${(latest.verse_b || []).join("\n")}</div>
+        </div>
       </div>`;
     out.appendChild(card);
   }
@@ -736,6 +928,7 @@
     b.onclick = () => {
       state.voiceA = b.dataset.voiceA;
       document.querySelectorAll("[data-voice-a]").forEach((x) => x.classList.toggle("active", x === b));
+      populateVoiceModelsForSeat("a");
       drawSound();
     };
   });
@@ -743,26 +936,39 @@
     b.onclick = () => {
       state.voiceB = b.dataset.voiceB;
       document.querySelectorAll("[data-voice-b]").forEach((x) => x.classList.toggle("active", x === b));
+      populateVoiceModelsForSeat("b");
       drawSound();
     };
   });
-  $("rap-voice-a").oninput = drawSound;
-  $("rap-voice-b").oninput = drawSound;
+  $("rap-preset-a").onchange = (e) => applyRosterPreset("a", e.target.value);
+  $("rap-preset-b").onchange = (e) => applyRosterPreset("b", e.target.value);
+  for (const id of ["rap-voice-a", "rap-voice-b", "rap-name-a", "rap-name-b"]) {
+    $(id).oninput = drawSound;
+  }
+  for (const id of ["rap-gender-a", "rap-gender-b", "rap-vmodel-a", "rap-vmodel-b"]) {
+    $(id).onchange = drawSound;
+  }
+
+  $("btn-battle-save").onclick = async () => {
+    const btn = $("btn-battle-save");
+    btn.disabled = true;
+    try {
+      await put("/api/battles/setup", collectBattleSpec());
+      btn.textContent = "✓ Saved";
+      setTimeout(() => { btn.textContent = "💾 Save Setup"; }, 1400);
+    } catch (e) {
+      setStatus("Could not save battle setup: " + e.message);
+    } finally {
+      btn.disabled = false;
+    }
+  };
 
   $("btn-battle-start").onclick = async () => {
     const btn = $("btn-battle-start");
     btn.disabled = true;
-    btn.textContent = "🎤 Writing bars…";
+    btn.textContent = "🎤 Running Session & Writing Bars…";
     try {
-      await post("/api/battles/start", {
-        theme: $("battle-theme").value.trim() || "Local Dual-GPU vs The Cloud",
-        rapper_a_name: $("rap-name-a").value.trim() || "MC Vulkan",
-        rapper_b_name: $("rap-name-b").value.trim() || "MC Tensor",
-        voice_a_source: state.voiceA,
-        voice_a_name: $("rap-voice-a").value.trim() || "Deep Studio A",
-        voice_b_source: state.voiceB,
-        voice_b_name: $("rap-voice-b").value.trim() || "Sharp Flow B",
-      });
+      await post("/api/battles/start", collectBattleSpec());
       await refreshAll();
     } catch (e) {
       $("battle-output").textContent = "Battle failed: " + e.message;

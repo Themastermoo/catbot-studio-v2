@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use audio_battle::{BattleRecord, BattleRoundSpec, RapperConfig, VoiceSource, load_battles, save_battles, voice_similarity_warning};
+use audio_battle::{
+    BattleRecord, BattleRoundSpec, RapperConfig, default_roster, load_battle_setup, load_battles,
+    save_battle_setup, save_battles, summarize_verse_check, voice_similarity_warning,
+};
 use axum::body::{Body, to_bytes};
 use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -73,6 +76,8 @@ pub fn attach(router: Router<Arc<StudioState>>) -> Router<Arc<StudioState>> {
         .route("/api/input-picture", post(upload_input_picture))
         .route("/api/producer/say", post(producer_say))
         .route("/api/battles", get(get_battles))
+        .route("/api/battles/options", get(get_battle_options))
+        .route("/api/battles/setup", axum::routing::put(put_battle_setup))
         .route("/api/battles/start", post(start_battle))
         .route("/comfy-door", any(comfy_door_root))
         .route("/comfy-door/", any(comfy_door_root))
@@ -693,85 +698,348 @@ async fn get_battles(
     Ok(Json(json!({ "battles": load_battles(&st.foundation.data_dir) })))
 }
 
-#[derive(Deserialize)]
-struct StartBattleReq {
-    theme: String,
-    rapper_a_name: String,
-    rapper_b_name: String,
-    voice_a_source: VoiceSource,
-    voice_a_name: String,
-    voice_b_source: VoiceSource,
-    voice_b_name: String,
+async fn fetch_ollama_models(client: &reqwest::Client, ollama_url: &str) -> Vec<String> {
+    let url = format!("{}/api/tags", ollama_url.trim_end_matches('/'));
+    let Ok(r) = client.get(&url).timeout(Duration::from_secs(2)).send().await else {
+        return Vec::new();
+    };
+    let Ok(v) = r.json::<Value>().await else {
+        return Vec::new();
+    };
+    let mut list: Vec<String> = v["models"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    // Prefer local Qwen text models first (per Benchmark Doc §8 / Studio V1).
+    list.sort_by_key(|name| {
+        let l = name.to_ascii_lowercase();
+        let is_qwen = l.contains("qwen");
+        let is_vl = l.contains("-vl");
+        (!is_qwen, is_vl, l)
+    });
+    list
 }
 
-async fn write_rap_verse(client: &reqwest::Client, ollama_url: &str, name: &str, opponent: &str, theme: &str) -> Vec<String> {
+fn discover_voicestudio_models() -> Vec<Value> {
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let vs_models = home.join("Toolbox/VoiceStudio/models");
+        if let Ok(entries) = std::fs::read_dir(&vs_models) {
+            for entry in entries.flatten() {
+                let raw = entry.file_name().to_string_lossy().to_string();
+                let lower = raw.to_ascii_lowercase();
+                let (id, label) = if lower.contains("omnivoice") {
+                    ("OmniVoice", "OmniVoice (VoiceStudio · installed)")
+                } else if lower.contains("higgs-audio") {
+                    ("Higgs Audio v2", "Higgs Audio v2 (VoiceStudio · installed)")
+                } else if lower.contains("chatterbox") {
+                    ("ChatterBox", "ChatterBox (VoiceStudio · installed)")
+                } else if lower.contains("kokoro") {
+                    ("Kokoro", "Kokoro TTS (VoiceStudio · installed)")
+                } else {
+                    continue;
+                };
+                if seen.insert(id.to_string()) {
+                    found.push(json!({ "id": id, "label": label, "installed": true }));
+                }
+            }
+        }
+    }
+    for (id, label) in [
+        ("OmniVoice", "OmniVoice (VoiceStudio)"),
+        ("Higgs Audio v2", "Higgs Audio v2 (VoiceStudio)"),
+        ("ChatterBox", "ChatterBox Voice Clone (VoiceStudio)"),
+    ] {
+        if seen.insert(id.to_string()) {
+            found.push(json!({ "id": id, "label": label, "installed": false }));
+        }
+    }
+    found
+}
+
+fn discover_comfy_voice_models(st: &StudioState) -> Vec<Value> {
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    let installs = discover_all_comfy_installs(&st.foundation.data_dir, &default_comfy_roots());
+    let mut dirs = vec![managed_models_dir(&st.foundation.data_dir)];
+    for inst in &installs {
+        dirs.push(
+            inst.base_dir
+                .as_ref()
+                .map(|b| b.join("models"))
+                .unwrap_or_else(|| inst.root_dir.join("models")),
+        );
+    }
+    if let Some(tb) = default_toolbox_models_dir() {
+        dirs.push(tb);
+    }
+    for dir in dirs {
+        for m in scan_models_dir(&dir) {
+            let l = m.name.to_ascii_lowercase();
+            let is_audio = matches!(m.kind, ModelKind::AudioEncoder)
+                || l.contains("ace")
+                || l.contains("yue")
+                || l.contains("audio")
+                || l.contains("music")
+                || l.contains("rap")
+                || l.contains("vocal")
+                || l.contains("chatter");
+            if is_audio && seen.insert(m.name.clone()) {
+                found.push(json!({
+                    "id": m.name,
+                    "label": format!("{} (installed)", m.name),
+                    "installed": true,
+                }));
+            }
+        }
+    }
+    for (id, label) in [
+        ("acestep_v1.5_xl_turbo_bf16.safetensors", "ACE-Step 1.5 XL Turbo (ComfyUI)"),
+        ("acestep_v1.5_xl + RapMachine LoRA", "ACE-Step 1.5 XL + RapMachine LoRA"),
+        ("acestep_v1.5_xl + Lyric2Vocal LoRA", "ACE-Step 1.5 XL + Lyric2Vocal LoRA"),
+        ("YuE2", "YuE2 Full-Song Generator (ComfyUI)"),
+        ("Stable Audio 3", "Stable Audio 3 (Instrumental / Beat Bed)"),
+        ("ChatterBox Voice Conversion", "ChatterBox Voice Conversion (ComfyUI)"),
+    ] {
+        if seen.insert(id.to_string()) {
+            found.push(json!({ "id": id, "label": label, "installed": false }));
+        }
+    }
+    found
+}
+
+async fn get_battle_options(
+    headers: HeaderMap,
+    State(st): State<Arc<StudioState>>,
+) -> Result<Json<Value>, StatusCode> {
+    check_key(&headers, &st.expected_key)?;
+    let ai_models = fetch_ollama_models(&st.http, &st.ollama_url).await;
+    let comfy_voice_models = discover_comfy_voice_models(&st);
+    let voicestudio_models = discover_voicestudio_models();
+    let mut setup = load_battle_setup(&st.foundation.data_dir);
+    let default_ai = ai_models.first().cloned().unwrap_or_else(|| "qwen3-vl:4b-instruct".into());
+    if setup.producer_model.trim().is_empty() {
+        setup.producer_model = default_ai.clone();
+    }
+    if setup.rapper_a.ai_model.trim().is_empty() {
+        setup.rapper_a.ai_model = default_ai.clone();
+    }
+    if setup.rapper_b.ai_model.trim().is_empty() {
+        setup.rapper_b.ai_model = ai_models.get(1).cloned().unwrap_or(default_ai);
+    }
+    Ok(Json(json!({
+        "roster": default_roster(),
+        "ai_models": ai_models,
+        "comfy_voice_models": comfy_voice_models,
+        "voicestudio_models": voicestudio_models,
+        "setup": setup,
+    })))
+}
+
+async fn put_battle_setup(
+    headers: HeaderMap,
+    State(st): State<Arc<StudioState>>,
+    Json(spec): Json<BattleRoundSpec>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_key(&headers, &st.expected_key)
+        .map_err(|s| (s, Json(json!({ "error": "unauthorized" }))))?;
+    save_battle_setup(&st.foundation.data_dir, &spec)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+    Ok(Json(json!({ "ok": true, "setup": spec })))
+}
+
+async fn write_battle_hook(
+    client: &reqwest::Client,
+    ollama_url: &str,
+    model: &str,
+    spec: &BattleRoundSpec,
+) -> Vec<String> {
     let url = format!("{}/api/chat", ollama_url.trim_end_matches('/'));
     let body = json!({
-        "model": "llama3.1:8b",
+        "model": model,
         "stream": false,
         "think": false,
         "messages": [
-            { "role": "system", "content": "Write exactly 8 punchy, rhythmic, clean rap battle bars (one bar per line, no intro or numbering)." },
-            { "role": "user", "content": format!("You are {name} battling {opponent} on the topic: {theme}. Drop 8 bars.") }
+            {
+                "role": "system",
+                "content": "You are the Studio Producer. Write a shared 4-line rap battle hook that both rappers perform. Each line is 7 to 11 syllables, rhyming in pairs (AABB), neutral (takes no side, no rapper names). Output only the 4 lines."
+            },
+            {
+                "role": "user",
+                "content": format!("Theme: {}. BPM: {}. Key: {}. Beat style: {}.", spec.theme, spec.bpm, spec.musical_key, spec.style_tags)
+            }
         ]
     });
-    if let Ok(r) = client.post(&url).json(&body).timeout(Duration::from_secs(25)).send().await
+    if let Ok(r) = client.post(&url).json(&body).timeout(Duration::from_secs(30)).send().await
         && r.status().is_success()
         && let Ok(v) = r.json::<Value>().await
         && let Some(txt) = v["message"]["content"].as_str()
     {
-        let lines: Vec<String> = txt.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+        let lines: Vec<String> = txt.lines().map(str::trim).filter(|l| !l.is_empty()).take(4).map(str::to_string).collect();
+        if lines.len() >= 2 {
+            return lines;
+        }
+    }
+    vec![
+        format!("Two voices step up when the {} drops,", spec.bpm),
+        "Studio lights on and the rhythm never stops.".into(),
+        format!("Heavy on the beat in {},", spec.musical_key),
+        "Only one crowd-favorite is walking out the door.".into(),
+    ]
+}
+
+async fn write_rap_verse(
+    client: &reqwest::Client,
+    ollama_url: &str,
+    rapper: &RapperConfig,
+    opponent: &RapperConfig,
+    spec: &BattleRoundSpec,
+    rebuttal_to: Option<&[String]>,
+) -> Vec<String> {
+    let model = if !rapper.ai_model.trim().is_empty() {
+        rapper.ai_model.as_str()
+    } else if !spec.producer_model.trim().is_empty() {
+        spec.producer_model.as_str()
+    } else {
+        "qwen3-vl:4b-instruct"
+    };
+    let bars = spec.bars_per_verse.clamp(4, 16);
+    let url = format!("{}/api/chat", ollama_url.trim_end_matches('/'));
+    let mut user_prompt = format!(
+        "Battle theme: {}.\nBeat: {} BPM, {}, {}.\nYour opponent is {} ({}).\n",
+        spec.theme, spec.bpm, spec.musical_key, spec.style_tags, opponent.name, opponent.persona
+    );
+    if !spec.roast_notes.trim().is_empty() {
+        user_prompt.push_str(&format!("Roast notes / facts to target: {}\n", spec.roast_notes.trim()));
+    }
+    if let Some(prev) = rebuttal_to
+        && !prev.is_empty()
+    {
+        user_prompt.push_str(&format!(
+            "\n{} just rapped these exact lines — flip and counter them directly:\n{}\n",
+            opponent.name,
+            prev.join("\n")
+        ));
+    }
+    user_prompt.push_str(&format!("\nWrite exactly {bars} lines. Only the words to rap."));
+
+    let sys = format!(
+        "You are {}, a battle rapper at Catbot Studio. {}\n\
+         This is a comedy rap battle between fictional characters. Be clever, cocky, and funny; no compliments or disclaimers. Keep language mild.\n\
+         Rules: exactly {bars} lines; each line 8 to 12 syllables; rhyme in pairs (AABB); no titles, numbers, brackets, or emoji.",
+        rapper.name, rapper.persona
+    );
+    let body = json!({
+        "model": model,
+        "stream": false,
+        "think": false,
+        "messages": [
+            { "role": "system", "content": sys },
+            { "role": "user", "content": user_prompt }
+        ]
+    });
+    if let Ok(r) = client.post(&url).json(&body).timeout(Duration::from_secs(45)).send().await
+        && r.status().is_success()
+        && let Ok(v) = r.json::<Value>().await
+        && let Some(txt) = v["message"]["content"].as_str()
+    {
+        let lines: Vec<String> = txt
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('[') && !l.starts_with('#'))
+            .take(bars as usize)
+            .map(str::to_string)
+            .collect();
         if !lines.is_empty() {
             return lines;
         }
     }
     vec![
-        format!("Yo it's {name} on the mic, local metal running hot,"),
+        format!("Yo it's {} on the mic, local metal running hot,", rapper.name),
         "Dual-GPU silicon taking everything you got.".into(),
-        format!("{opponent} talking big about {theme},"),
-        "While my 16 gig pipeline splits the whole scene.".into(),
+        format!("{} talking big about {},", opponent.name, spec.theme),
+        "While my sixteen gig pipeline splits the whole scene.".into(),
     ]
 }
 
 async fn start_battle(
     headers: HeaderMap,
     State(st): State<Arc<StudioState>>,
-    Json(req): Json<StartBattleReq>,
+    Json(mut spec): Json<BattleRoundSpec>,
 ) -> Result<Json<Value>, StatusCode> {
     check_key(&headers, &st.expected_key)?;
-    let a = RapperConfig {
-        name: req.rapper_a_name,
-        color: "coral".into(),
-        ai_model: "llama3.1:8b".into(),
-        voice_source: req.voice_a_source,
-        voice_name: req.voice_a_name,
-    };
-    let b = RapperConfig {
-        name: req.rapper_b_name,
-        color: "purple".into(),
-        ai_model: "llama3.1:8b".into(),
-        voice_source: req.voice_b_source,
-        voice_name: req.voice_b_name,
-    };
-    let warning = voice_similarity_warning(&a, &b);
-    let (va, vb) = tokio::join!(
-        write_rap_verse(&st.http, &st.ollama_url, &a.name, &b.name, &req.theme),
-        write_rap_verse(&st.http, &st.ollama_url, &b.name, &a.name, &req.theme),
-    );
+    if spec.theme.trim().is_empty() {
+        spec.theme = "Local Dual-GPU vs The Cloud".into();
+    }
+    spec.bpm = spec.bpm.clamp(70, 140);
+    spec.bars_per_verse = spec.bars_per_verse.clamp(4, 16);
+    spec.rounds = spec.rounds.clamp(1, 2);
+
+    // Resolve default local Ollama model if any seat left blank.
+    let models = fetch_ollama_models(&st.http, &st.ollama_url).await;
+    let fallback_ai = models.first().cloned().unwrap_or_else(|| "qwen3-vl:4b-instruct".into());
+    if spec.producer_model.trim().is_empty() {
+        spec.producer_model = fallback_ai.clone();
+    }
+    if spec.rapper_a.ai_model.trim().is_empty() {
+        spec.rapper_a.ai_model = fallback_ai.clone();
+    }
+    if spec.rapper_b.ai_model.trim().is_empty() {
+        spec.rapper_b.ai_model = fallback_ai;
+    }
+
+    // Persist setup so customizations stay between visits.
+    let _ = save_battle_setup(&st.foundation.data_dir, &spec);
+
+    let warning = voice_similarity_warning(&spec.rapper_a, &spec.rapper_b);
+    let hook = write_battle_hook(&st.http, &st.ollama_url, &spec.producer_model, &spec).await;
+
+    // Sequential "Pass the Mic" so Rapper B sees Rapper A's exact bars and counters them!
+    let mut verse_a = Vec::new();
+    let mut verse_b = Vec::new();
+    for _round in 0..spec.rounds {
+        let va = write_rap_verse(
+            &st.http,
+            &st.ollama_url,
+            &spec.rapper_a,
+            &spec.rapper_b,
+            &spec,
+            if verse_b.is_empty() { None } else { Some(&verse_b) },
+        )
+        .await;
+        let vb = write_rap_verse(
+            &st.http,
+            &st.ollama_url,
+            &spec.rapper_b,
+            &spec.rapper_a,
+            &spec,
+            Some(&va),
+        )
+        .await;
+        verse_a.extend(va);
+        verse_b.extend(vb);
+    }
+
+    let syllable_report = Some(summarize_verse_check(
+        &verse_a,
+        &verse_b,
+        spec.bars_per_verse * spec.rounds,
+    ));
+
+    spec.id = Uuid::new_v4().to_string();
     let rec = BattleRecord {
-        spec: BattleRoundSpec {
-            id: Uuid::new_v4().to_string(),
-            theme: req.theme,
-            producer_model: "llama3.1:8b".into(),
-            rapper_a: a,
-            rapper_b: b,
-            bars_per_verse: 8,
-            bpm: 92,
-        },
+        spec,
         stage: "done".into(),
-        verse_a: va,
-        verse_b: vb,
+        hook,
+        verse_a,
+        verse_b,
         voice_warning: warning,
+        syllable_report,
         created_at: Utc::now().to_rfc3339(),
     };
     let mut all = load_battles(&st.foundation.data_dir);

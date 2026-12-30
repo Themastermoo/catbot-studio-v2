@@ -74,6 +74,7 @@
 }
 
 *, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html, body {
   margin: 0;
   height: 100%;
@@ -530,11 +531,43 @@ textarea { resize: vertical; }
 /* ---- Room 3: Sound / Rap Battle ---- */
 .battle-grid {
   display: grid;
-  grid-template-columns: 1fr auto 1fr;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   gap: 10px;
   align-items: stretch;
 }
-@media (max-width: 780px) { .battle-grid { grid-template-columns: 1fr; } }
+.battle-top-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+}
+.battle-settings-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.stage-pips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.stage-pip {
+  font: 600 10.5px var(--mono);
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  background: rgb(var(--c-glass) / 0.65);
+}
+.stage-pip.done {
+  color: var(--accent);
+  border-color: rgb(var(--c-glow) / 0.5);
+  background: rgb(var(--c-glow) / 0.12);
+}
+@media (max-width: 860px) {
+  .battle-grid, .battle-top-grid { grid-template-columns: 1fr; }
+  .battle-settings-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .vs-badge {
   align-self: center;
   justify-self: center;
