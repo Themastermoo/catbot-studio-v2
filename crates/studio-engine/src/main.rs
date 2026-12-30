@@ -823,9 +823,11 @@ pub(crate) async fn run_desk_render(
         &st.foundation.data_dir,
         &default_comfy_roots(),
     );
+    let connected = engine_runtime::load_connected_endpoints(&st.foundation.data_dir);
     let routing = engine_runtime::JobRouting::load(&st.foundation.data_dir);
-    let target_url = engine_runtime::resolve_comfy_url_for_job(
+    let target_url = engine_runtime::resolve_comfy_url_for_job_with_connected(
         &installs,
+        &connected,
         &routing,
         if req.job_kind.is_empty() { "image" } else { &req.job_kind },
         &st.comfy_url,

@@ -85,12 +85,93 @@ pub struct JobRouting {
 impl Default for JobRouting {
     fn default() -> Self {
         Self {
-            image_install: "comfyui-amd".into(),
-            video_install: "comfyui-amd".into(),
-            audio_install: "comfyui".into(),
+            image_install: "studio-comfy-rocm".into(),
+            video_install: "studio-comfy-rocm".into(),
+            audio_install: "studio-comfy-cuda".into(),
             idle_stop_minutes: DEFAULT_IDLE_STOP_MINUTES,
         }
     }
+}
+
+/// A user-connected already-running loopback ComfyUI endpoint (`http://127.0.0.1:<port>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectedComfyEndpoint {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub backend: GpuBackend,
+}
+
+pub fn is_loopback_http_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("http://") else {
+        return false;
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    host.starts_with("127.0.0.1:")
+        || host == "127.0.0.1"
+        || host.starts_with("localhost:")
+        || host == "localhost"
+        || host.starts_with("[::1]:")
+        || host == "[::1]"
+}
+
+pub fn load_connected_endpoints(data_dir: &Path) -> Vec<ConnectedComfyEndpoint> {
+    std::fs::read_to_string(data_dir.join("connected-comfyui.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_connected_endpoints(data_dir: &Path, list: &[ConnectedComfyEndpoint]) -> Result<(), String> {
+    std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec_pretty(list).map_err(|e| e.to_string())?;
+    std::fs::write(data_dir.join("connected-comfyui.json"), bytes).map_err(|e| e.to_string())
+}
+
+pub fn upsert_connected_endpoint(
+    data_dir: &Path,
+    name: &str,
+    url: &str,
+    backend: GpuBackend,
+) -> Result<ConnectedComfyEndpoint, String> {
+    let clean_url = url.trim().trim_end_matches('/').to_string();
+    if !is_loopback_http_url(&clean_url) {
+        return Err("Only loopback http://127.0.0.1:<port> or http://localhost:<port> ComfyUI addresses are allowed.".into());
+    }
+    let clean_name = if name.trim().is_empty() {
+        format!("Running ComfyUI ({})", clean_url.trim_start_matches("http://"))
+    } else {
+        name.trim().to_string()
+    };
+    let slug: String = clean_name
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let id = format!("ext-{}", slug.trim_matches('-'));
+    let entry = ConnectedComfyEndpoint {
+        id: id.clone(),
+        name: clean_name,
+        url: clean_url.clone(),
+        backend,
+    };
+    let mut all = load_connected_endpoints(data_dir);
+    all.retain(|e| e.id != id && e.url != clean_url);
+    all.push(entry.clone());
+    save_connected_endpoints(data_dir, &all)?;
+    Ok(entry)
+}
+
+pub fn remove_connected_endpoint(data_dir: &Path, id: &str) -> Result<bool, String> {
+    let mut all = load_connected_endpoints(data_dir);
+    let before = all.len();
+    all.retain(|e| e.id != id);
+    let changed = all.len() != before;
+    if changed {
+        save_connected_endpoints(data_dir, &all)?;
+    }
+    Ok(changed)
 }
 
 impl JobRouting {
@@ -386,10 +467,11 @@ impl Drop for RuntimeSupervisor {
     }
 }
 
-/// Resolves the ComfyUI loopback URL for a job kind (`image` / `video` / `audio`), preferring the
-/// routed install if detected, otherwise falling back to the first detected install or `fallback`.
-pub fn resolve_comfy_url_for_job(
+/// Resolves the ComfyUI loopback URL for a job kind (`image` / `video` / `audio`), checking
+/// connected custom endpoints, Studio-owned managed installs, and external installs.
+pub fn resolve_comfy_url_for_job_with_connected(
     installs: &[ComfyInstall],
+    connected: &[ConnectedComfyEndpoint],
     routing: &JobRouting,
     job_kind: &str,
     fallback: &str,
@@ -399,13 +481,38 @@ pub fn resolve_comfy_url_for_job(
         "audio" => &routing.audio_install,
         _ => &routing.image_install,
     };
+    if let Some(ep) = connected.iter().find(|e| e.id.eq_ignore_ascii_case(want)) {
+        return ep.url.clone();
+    }
     if let Some(found) = installs.iter().find(|i| i.id.eq_ignore_ascii_case(want)) {
         return format!("http://127.0.0.1:{}", found.default_port);
+    }
+    // Fall back to matching backend when default studio-comfy-* isn't installed yet.
+    if want.contains("rocm") || want.contains("amd") {
+        if let Some(amd) = installs.iter().find(|i| i.backend == GpuBackend::Amd) {
+            return format!("http://127.0.0.1:{}", amd.default_port);
+        }
+    } else if (want.contains("cuda") || want.contains("nvidia"))
+        && let Some(nv) = installs.iter().find(|i| i.backend == GpuBackend::Nvidia)
+    {
+        return format!("http://127.0.0.1:{}", nv.default_port);
     }
     if let Some(first) = installs.first() {
         return format!("http://127.0.0.1:{}", first.default_port);
     }
+    if let Some(ep) = connected.first() {
+        return ep.url.clone();
+    }
     fallback.to_string()
+}
+
+pub fn resolve_comfy_url_for_job(
+    installs: &[ComfyInstall],
+    routing: &JobRouting,
+    job_kind: &str,
+    fallback: &str,
+) -> String {
+    resolve_comfy_url_for_job_with_connected(installs, &[], routing, job_kind, fallback)
 }
 
 #[cfg(test)]

@@ -20,8 +20,9 @@ use chrono::Utc;
 use comfy_blinds::{apply_blind_values, extract_blind_controls, inject_hands_into_html, save_input_picture};
 use engine_runtime::{
     GpuBackend, JobRouting, ManagedComfyConfig, default_toolbox_models_dir,
-    discover_all_comfy_installs, managed_base_dir, managed_models_dir, resolve_comfy_url_for_job,
-    sync_managed_base_and_paths,
+    discover_all_comfy_installs, load_connected_endpoints, managed_base_dir, managed_models_dir,
+    remove_connected_endpoint, resolve_comfy_url_for_job_with_connected,
+    sync_managed_base_and_paths, upsert_connected_endpoint,
 };
 use model_vault::{
     ModelKind, free_disk_bytes, import_from_downloads, is_nsfw_model, scan_comfy_models,
@@ -61,6 +62,8 @@ pub fn attach(router: Router<Arc<StudioState>>) -> Router<Arc<StudioState>> {
         .route("/api/runtime/managed/status", get(managed_status))
         .route("/api/runtime/managed/install", post(install_managed_comfy))
         .route("/api/runtime/managed/share-models", axum::routing::put(set_share_toolbox_models))
+        .route("/api/runtime/connect", post(connect_external_comfy))
+        .route("/api/runtime/connect/{id}", axum::routing::delete(disconnect_external_comfy))
         .route("/api/runtime/{id}/start", post(start_comfy))
         .route("/api/runtime/{id}/stop", post(stop_comfy))
         .route("/api/models", get(local_models_info))
@@ -128,8 +131,10 @@ async fn runtime_info(
 ) -> Result<Json<Value>, StatusCode> {
     check_key(&headers, &st.expected_key)?;
     let installs = discover_all_comfy_installs(&st.foundation.data_dir, &default_comfy_roots());
+    let connected = load_connected_endpoints(&st.foundation.data_dir);
     let routing = JobRouting::load(&st.foundation.data_dir);
-    let mut active_url = resolve_comfy_url_for_job(&installs, &routing, "image", &st.comfy_url);
+    let mut active_url =
+        resolve_comfy_url_for_job_with_connected(&installs, &connected, &routing, "image", &st.comfy_url);
 
     let mut out = Vec::new();
     let mut first_online_url: Option<String> = None;
@@ -158,6 +163,26 @@ async fn runtime_info(
             "managed_by_studio": st.supervisor.is_managed_running(&inst.id),
         }));
     }
+    let mut connected_out = Vec::new();
+    for ep in &connected {
+        let (online, comfy_version) = probe_comfy_version(&st.http, &ep.url).await;
+        if online {
+            if ep.url == active_url {
+                active_is_online = true;
+            }
+            if first_online_url.is_none() {
+                first_online_url = Some(ep.url.clone());
+            }
+        }
+        connected_out.push(json!({
+            "id": ep.id,
+            "name": ep.name,
+            "url": ep.url,
+            "backend": ep.backend,
+            "online": online,
+            "comfy_version": comfy_version,
+        }));
+    }
     if !active_is_online && let Some(up) = first_online_url {
         active_url = up;
     }
@@ -172,6 +197,7 @@ async fn runtime_info(
         "live_diffusion_models": live_diffusion_models,
         "routing": routing,
         "installs": out,
+        "connected": connected_out,
         "managed": {
             "comfy_version": engine_runtime::COMFYUI_VERSION,
             "base_dir": managed_base_dir(&st.foundation.data_dir),
@@ -181,6 +207,51 @@ async fn runtime_info(
             "gpus": gpus,
         },
     })))
+}
+
+#[derive(Deserialize)]
+struct ConnectExternalReq {
+    #[serde(default)]
+    name: String,
+    url: String,
+    #[serde(default)]
+    backend: Option<String>,
+}
+
+async fn connect_external_comfy(
+    headers: HeaderMap,
+    State(st): State<Arc<StudioState>>,
+    Json(req): Json<ConnectExternalReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_key(&headers, &st.expected_key)
+        .map_err(|s| (s, Json(json!({ "error": "unauthorized" }))))?;
+    let backend = match req.backend.as_deref().unwrap_or("auto").to_ascii_lowercase().as_str() {
+        "amd" | "rocm" => GpuBackend::Amd,
+        "nvidia" | "cuda" => GpuBackend::Nvidia,
+        "cpu" => GpuBackend::Cpu,
+        _ => GpuBackend::Auto,
+    };
+    let entry = upsert_connected_endpoint(&st.foundation.data_dir, &req.name, &req.url, backend)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))))?;
+    let (online, comfy_version) = probe_comfy_version(&st.http, &entry.url).await;
+    Ok(Json(json!({
+        "ok": true,
+        "endpoint": entry,
+        "online": online,
+        "comfy_version": comfy_version,
+    })))
+}
+
+async fn disconnect_external_comfy(
+    headers: HeaderMap,
+    State(st): State<Arc<StudioState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_key(&headers, &st.expected_key)
+        .map_err(|s| (s, Json(json!({ "error": "unauthorized" }))))?;
+    let removed = remove_connected_endpoint(&st.foundation.data_dir, &id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+    Ok(Json(json!({ "ok": removed })))
 }
 
 async fn managed_status(
@@ -1074,13 +1145,28 @@ async fn comfy_door_subpath(
 
 async fn proxy_comfy(st: &StudioState, subpath: &str, req: Request) -> Response {
     let installs = discover_all_comfy_installs(&st.foundation.data_dir, &default_comfy_roots());
+    let connected = load_connected_endpoints(&st.foundation.data_dir);
     let routing = JobRouting::load(&st.foundation.data_dir);
-    let mut base = resolve_comfy_url_for_job(&installs, &routing, "image", &st.comfy_url);
+    let mut base = resolve_comfy_url_for_job_with_connected(
+        &installs,
+        &connected,
+        &routing,
+        "image",
+        &st.comfy_url,
+    );
     if !probe_comfy_version(&st.http, &base).await.0 {
         for inst in &installs {
             let cand = format!("http://127.0.0.1:{}", inst.default_port);
             if cand != base && probe_comfy_version(&st.http, &cand).await.0 {
                 base = cand;
+                break;
+            }
+        }
+    }
+    if !probe_comfy_version(&st.http, &base).await.0 {
+        for ep in &connected {
+            if ep.url != base && probe_comfy_version(&st.http, &ep.url).await.0 {
+                base = ep.url.clone();
                 break;
             }
         }

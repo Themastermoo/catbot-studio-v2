@@ -410,50 +410,43 @@
 
   function drawSetup() {
     const rt = state.runtime;
-    const box = $("setup-gpus");
+    const studioBox = $("setup-studio-gpus");
+    const extBox = $("setup-external-gpus");
     const managedBox = $("setup-managed");
     const routeBox = $("setup-routing");
-    box.textContent = "";
+    const connBox = $("setup-connected-list");
+    if (!studioBox || !extBox) return;
+    studioBox.textContent = "";
+    extBox.textContent = "";
     if (!rt) {
-      box.innerHTML = `<div class="muted">Checking local ComfyUI installs…</div>`;
+      studioBox.innerHTML = `<div class="muted">Checking ComfyUI runtimes…</div>`;
       return;
     }
     const installs = rt.installs || [];
-    const anyUp = installs.some((i) => i.online);
-    $("setup-health-pill").textContent = anyUp ? "ALL READY" : "NEEDS START";
+    const connected = rt.connected || [];
+    const studioInstalls = installs.filter((i) => i.studio_owned);
+    const externalInstalls = installs.filter((i) => !i.studio_owned);
+    const anyUp = installs.some((i) => i.online) || connected.some((c) => c.online);
+    $("setup-health-pill").textContent = anyUp ? "READY" : "NEEDS SETUP";
     $("setup-health-pill").className = `pill ${anyUp ? "pill-ok" : "pill-warn"}`;
-    const studioOwnedCount = installs.filter((i) => i.studio_owned).length;
-    $("setup-health-note").textContent = `${studioOwnedCount} Studio-owned + ${installs.length - studioOwnedCount} external ComfyUI install(s) · OOM-isolated (oom_score_adj=700) · Loopback 127.0.0.1 only.`;
+    $("setup-health-note").textContent = `${studioInstalls.length} Studio-managed · ${externalInstalls.length} discovered on PC · ${connected.length} custom connected · OOM-isolated (oom_score_adj=700) · Loopback 127.0.0.1 only.`;
 
-    // Studio's Own Managed ComfyUI card (mirrors Studio V1 per-GPU self-contained ComfyUI)
     const mg = rt.managed || {};
     const prog = mg.progress || { state: "idle", step: 0, total_steps: 6, step_label: "", log: [] };
     const isInstalling = prog.state === "running";
     ensureManagedPoll(isInstalling);
 
+    const routing = rt.routing || { image_install: "studio-comfy-rocm", video_install: "studio-comfy-rocm", audio_install: "studio-comfy-cuda", idle_stop_minutes: 15 };
+
+    // TOP: Studio's Own Managed ComfyUI controls + GPU slot cards
     if (managedBox) {
       managedBox.textContent = "";
-      const hasCuda = installs.some((i) => i.id === "studio-comfy-cuda");
-      const hasRocm = installs.some((i) => i.id === "studio-comfy-rocm");
-      const hasCpu = installs.some((i) => i.id === "studio-comfy-cpu");
-      const head = document.createElement("div");
-      head.className = "row";
-      head.innerHTML = `
-        <div>
-          <strong>🛠 Studio's Own Managed ComfyUI (${mg.comfy_version || "v0.48.2"})</strong>
-          <div class="muted">Installs &amp; runs Studio's own isolated ComfyUI per GPU inside Studio's data folder (ports :3921 NVIDIA / :3925 AMD), auto-started with Studio V2.</div>
-        </div>
-        <span class="pill ${isInstalling ? "pill-warn" : studioOwnedCount ? "pill-ok" : ""}">${isInstalling ? `INSTALLING ${prog.step}/${prog.total_steps}` : studioOwnedCount ? `${studioOwnedCount} INSTALLED` : "NOT INSTALLED"}</span>
-      `;
-      managedBox.appendChild(head);
-
       if (mg.base_dir) {
         const pathEl = document.createElement("div");
         pathEl.className = "mono";
-        pathEl.textContent = `Shared library: ${mg.base_dir}`;
+        pathEl.textContent = `Studio ComfyUI ${mg.comfy_version || "v0.48.2"} shared library: ${mg.base_dir}`;
         managedBox.appendChild(pathEl);
       }
-
       if (mg.toolbox_models_dir) {
         const shareRow = document.createElement("label");
         shareRow.className = "row-start";
@@ -465,7 +458,7 @@
           try {
             await put("/api/runtime/managed/share-models", { enabled: cb.checked });
             if (state.runtime?.managed) state.runtime.managed.share_toolbox_models = cb.checked;
-            setStatus(cb.checked ? "Linked ~/Toolbox/ComfyUI/models into Studio's ComfyUI (restart Studio ComfyUI to apply)." : "Unlinked ~/Toolbox/ComfyUI/models.");
+            setStatus(cb.checked ? "Linked ~/Toolbox/ComfyUI/models into Studio's ComfyUI." : "Unlinked ~/Toolbox/ComfyUI/models.");
           } catch (e) { setStatus(e.message); }
         };
         const txt = document.createElement("span");
@@ -473,41 +466,10 @@
         shareRow.append(cb, txt);
         managedBox.appendChild(shareRow);
       }
-
-      const btnRow = document.createElement("div");
-      btnRow.className = "row-start";
-      const makeInstallBtn = (backend, label, installed) => {
-        const b = document.createElement("button");
-        b.type = "button";
-        b.className = installed ? "btn btn-sm" : "btn btn-accent btn-sm";
-        b.disabled = isInstalling;
-        b.textContent = installed ? `↻ Reinstall ${label}` : `⬇ Install ${label}`;
-        b.onclick = async () => {
-          b.disabled = true;
-          try {
-            await post("/api/runtime/managed/install", {
-              backend,
-              share_toolbox_models: mg.share_toolbox_models !== false,
-            });
-            await refreshAll();
-          } catch (e) {
-            setStatus("Managed ComfyUI install error: " + e.message);
-            b.disabled = false;
-          }
-        };
-        return b;
-      };
-      btnRow.append(
-        makeInstallBtn("rocm", "AMD ROCm (:3925)", hasRocm),
-        makeInstallBtn("cuda", "NVIDIA CUDA (:3921)", hasCuda),
-        makeInstallBtn("cpu", "CPU (:3920)", hasCpu),
-      );
-      managedBox.appendChild(btnRow);
-
       if (prog.state && prog.state !== "idle") {
         const statusEl = document.createElement("div");
         statusEl.className = "mono";
-        statusEl.textContent = `${prog.step_label || prog.state}`;
+        statusEl.textContent = `[${prog.step}/${prog.total_steps}] ${prog.step_label || prog.state}`;
         managedBox.appendChild(statusEl);
         if (prog.log && prog.log.length) {
           const pre = document.createElement("pre");
@@ -520,45 +482,87 @@
       }
     }
 
-    for (const inst of installs) {
+    // Studio's own per-GPU cards (always visible at top so Moo can install/start/stop directly!)
+    const managedSlots = [
+      { id: "studio-comfy-rocm", backend: "rocm", cardClass: "gpu-card-amd", title: "🔴 AMD ROCm (16 GB) — Studio ComfyUI", port: 3925 },
+      { id: "studio-comfy-cuda", backend: "cuda", cardClass: "gpu-card-nvidia", title: "🟢 NVIDIA CUDA (8 GB) — Studio ComfyUI", port: 3921 },
+      { id: "studio-comfy-cpu", backend: "cpu", cardClass: "", title: "🖥 CPU Fallback — Studio ComfyUI", port: 3920 },
+    ];
+    for (const slot of managedSlots) {
+      const inst = studioInstalls.find((i) => i.id === slot.id);
       const card = document.createElement("div");
-      card.className = `card ${inst.backend === "amd" ? "gpu-card-amd" : "gpu-card-nvidia"}`;
-      const gpuLabel = inst.backend === "amd" ? "🔴 AMD 16 GB" : inst.backend === "cpu" ? "🖥 CPU" : "🟢 NVIDIA 8 GB";
+      card.className = `card ${slot.cardClass}`;
       card.innerHTML = `
         <div class="row">
-          <strong>${gpuLabel} — ${inst.name}</strong>
-          <span class="pill ${inst.online ? "pill-ok" : "pill-warn"}">${inst.online ? `ONLINE :${inst.default_port}` : `STOPPED :${inst.default_port}`}</span>
+          <strong>${slot.title}</strong>
+          <span class="pill ${inst?.online ? "pill-ok" : inst ? "pill-warn" : ""}">${inst?.online ? `ONLINE :${slot.port}` : inst ? `INSTALLED :${slot.port}` : `NOT INSTALLED :${slot.port}`}</span>
         </div>
-        <div class="mono">${inst.root_dir}</div>
-        <div class="mono">${inst.studio_owned ? "★ Studio-owned · " : ""}${inst.comfy_version ? `ComfyUI v${inst.comfy_version}` : "Not responding"}${inst.managed_by_studio ? " · Running under Studio" : inst.online ? " · External process" : ""}</div>
+        <div class="mono">${inst ? `${inst.comfy_version ? `ComfyUI v${inst.comfy_version}` : "Ready to start"} · Studio-owned` : `Install Studio's own isolated ComfyUI ${mg.comfy_version || "v0.48.2"} for this card`}</div>
       `;
       const row = document.createElement("div");
       row.className = "row-start";
-      if (!inst.online) {
-        const start = document.createElement("button");
-        start.className = "btn btn-accent btn-sm";
-        start.textContent = "▶ Start ComfyUI";
-        start.onclick = async () => {
-          start.disabled = true;
-          try { await post(`/api/runtime/${encodeURIComponent(inst.id)}/start`, {}); await refreshAll(); } catch (e) { setStatus(e.message); }
+      if (!inst) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn btn-accent btn-sm";
+        btn.disabled = isInstalling;
+        btn.textContent = `⬇ Install & Run (:${slot.port})`;
+        btn.onclick = async () => {
+          btn.disabled = true;
+          try {
+            await post("/api/runtime/managed/install", { backend: slot.backend, share_toolbox_models: mg.share_toolbox_models !== false });
+            await refreshAll();
+          } catch (e) { setStatus(e.message); btn.disabled = false; }
         };
-        row.appendChild(start);
-      } else if (inst.managed_by_studio) {
-        const stop = document.createElement("button");
-        stop.className = "btn btn-danger btn-sm";
-        stop.textContent = "■ Stop";
-        stop.onclick = async () => {
-          stop.disabled = true;
-          await post(`/api/runtime/${encodeURIComponent(inst.id)}/stop`, {});
-          await refreshAll();
+        row.appendChild(btn);
+      } else {
+        if (!inst.online) {
+          const start = document.createElement("button");
+          start.type = "button";
+          start.className = "btn btn-accent btn-sm";
+          start.textContent = "▶ Start";
+          start.onclick = async () => {
+            start.disabled = true;
+            try { await post(`/api/runtime/${encodeURIComponent(inst.id)}/start`, {}); await refreshAll(); } catch (e) { setStatus(e.message); }
+          };
+          row.appendChild(start);
+        } else if (inst.managed_by_studio) {
+          const stop = document.createElement("button");
+          stop.type = "button";
+          stop.className = "btn btn-danger btn-sm";
+          stop.textContent = "■ Stop";
+          stop.onclick = async () => {
+            stop.disabled = true;
+            await post(`/api/runtime/${encodeURIComponent(inst.id)}/stop`, {});
+            await refreshAll();
+          };
+          row.appendChild(stop);
+        }
+        const reinstall = document.createElement("button");
+        reinstall.type = "button";
+        reinstall.className = "btn btn-sm";
+        reinstall.disabled = isInstalling;
+        reinstall.textContent = "↻ Repair / Reinstall";
+        reinstall.onclick = async () => {
+          reinstall.disabled = true;
+          try {
+            await post("/api/runtime/managed/install", { backend: slot.backend, share_toolbox_models: mg.share_toolbox_models !== false });
+            await refreshAll();
+          } catch (e) { setStatus(e.message); reinstall.disabled = false; }
         };
-        row.appendChild(stop);
+        row.appendChild(reinstall);
       }
       card.appendChild(row);
-      box.appendChild(card);
+      studioBox.appendChild(card);
     }
 
-    const routing = rt.routing || { image_install: "comfyui-amd", video_install: "comfyui-amd", audio_install: "comfyui", idle_stop_minutes: 15 };
+    // Build unified target list for Job-to-GPU Routing (Studio-owned first, then external/connected)
+    const allTargets = [
+      ...studioInstalls.map((i) => ({ id: i.id, label: `★ ${i.name} (:${i.default_port})` })),
+      ...externalInstalls.map((i) => ({ id: i.id, label: `Existing: ${i.name} (${i.backend.toUpperCase()} :${i.default_port})` })),
+      ...connected.map((c) => ({ id: c.id, label: `Connected: ${c.name} (${c.url})` })),
+    ];
+
     routeBox.textContent = "";
     for (const [key, label] of [["image_install", "Image Desk jobs"], ["video_install", "Video Desk jobs"], ["audio_install", "Sound / Rap Battle jobs"]]) {
       const r = document.createElement("div");
@@ -566,13 +570,17 @@
       const lbl = document.createElement("span");
       lbl.textContent = label;
       const sel = document.createElement("select");
-      for (const inst of installs) {
+      for (const t of allTargets) {
         const o = document.createElement("option");
-        o.value = inst.id;
-        o.textContent = `${inst.name} (${inst.backend.toUpperCase()} :${inst.default_port})`;
+        o.value = t.id;
+        o.textContent = t.label;
         sel.appendChild(o);
       }
-      sel.value = routing[key] || installs[0]?.id || "";
+      if (allTargets.some((t) => t.id === routing[key])) {
+        sel.value = routing[key];
+      } else if (allTargets.length) {
+        sel.value = allTargets[0].id;
+      }
       sel.onchange = async () => {
         routing[key] = sel.value;
         await put("/api/runtime/routing", routing);
@@ -586,6 +594,95 @@
       routing.idle_stop_minutes = Number(e.target.value) || 0;
       await put("/api/runtime/routing", routing);
     };
+
+    // DOWN BELOW: Discovered already-installed ComfyUI copies on this PC
+    if (!externalInstalls.length) {
+      extBox.innerHTML = `<div class="muted">No external ComfyUI folders found in ~/Toolbox or ~.</div>`;
+    } else {
+      for (const inst of externalInstalls) {
+        const card = document.createElement("div");
+        card.className = `card ${inst.backend === "amd" ? "gpu-card-amd" : "gpu-card-nvidia"}`;
+        const gpuLabel = inst.backend === "amd" ? "🔴 AMD 16 GB" : "🟢 NVIDIA 8 GB";
+        card.innerHTML = `
+          <div class="row">
+            <strong>${gpuLabel} — ${inst.name}</strong>
+            <span class="pill ${inst.online ? "pill-ok" : "pill-warn"}">${inst.online ? `ONLINE :${inst.default_port}` : `STOPPED :${inst.default_port}`}</span>
+          </div>
+          <div class="mono">${inst.root_dir}</div>
+          <div class="mono">${inst.comfy_version ? `ComfyUI v${inst.comfy_version}` : "Not responding"}${inst.managed_by_studio ? " · Started by Studio" : inst.online ? " · Already running" : ""}</div>
+        `;
+        const row = document.createElement("div");
+        row.className = "row-start";
+        if (!inst.online) {
+          const start = document.createElement("button");
+          start.type = "button";
+          start.className = "btn btn-sm";
+          start.textContent = "▶ Start";
+          start.onclick = async () => {
+            start.disabled = true;
+            try { await post(`/api/runtime/${encodeURIComponent(inst.id)}/start`, {}); await refreshAll(); } catch (e) { setStatus(e.message); }
+          };
+          row.appendChild(start);
+        } else if (inst.managed_by_studio) {
+          const stop = document.createElement("button");
+          stop.type = "button";
+          stop.className = "btn btn-danger btn-sm";
+          stop.textContent = "■ Stop";
+          stop.onclick = async () => {
+            stop.disabled = true;
+            await post(`/api/runtime/${encodeURIComponent(inst.id)}/stop`, {});
+            await refreshAll();
+          };
+          row.appendChild(stop);
+        }
+        const useBtn = document.createElement("button");
+        useBtn.type = "button";
+        useBtn.className = "btn btn-sm";
+        useBtn.textContent = "⚡ Use as Default";
+        useBtn.onclick = async () => {
+          routing.image_install = inst.id;
+          routing.video_install = inst.id;
+          await put("/api/runtime/routing", routing);
+          await refreshAll();
+        };
+        row.appendChild(useBtn);
+        card.appendChild(row);
+        extBox.appendChild(card);
+      }
+    }
+
+    // DOWN BELOW: Custom connected already-running ComfyUI addresses
+    if (connBox) {
+      connBox.textContent = "";
+      for (const ep of connected) {
+        const row = document.createElement("div");
+        row.className = "row";
+        row.innerHTML = `<div><strong>${ep.name}</strong> <span class="mono">${ep.url}</span> <span class="pill ${ep.online ? "pill-ok" : "pill-warn"}">${ep.online ? `ONLINE${ep.comfy_version ? ` v${ep.comfy_version}` : ""}` : "OFFLINE"}</span></div>`;
+        const actions = document.createElement("div");
+        actions.className = "row-start";
+        const useBtn = document.createElement("button");
+        useBtn.type = "button";
+        useBtn.className = "btn btn-sm";
+        useBtn.textContent = "⚡ Use";
+        useBtn.onclick = async () => {
+          routing.image_install = ep.id;
+          routing.video_install = ep.id;
+          await put("/api/runtime/routing", routing);
+          await refreshAll();
+        };
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-danger btn-sm";
+        delBtn.textContent = "✕";
+        delBtn.onclick = async () => {
+          await api(`/api/runtime/connect/${encodeURIComponent(ep.id)}`, { method: "DELETE" });
+          await refreshAll();
+        };
+        actions.append(useBtn, delBtn);
+        row.appendChild(actions);
+        connBox.appendChild(row);
+      }
+    }
   }
 
   function fillSelect(el, items, currentValue) {
@@ -977,6 +1074,26 @@
       btn.textContent = "▶ Start Rap Battle";
     }
   };
+
+  if ($("setup-connect-form")) {
+    $("setup-connect-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const url = $("connect-url").value.trim();
+      if (!url) return;
+      try {
+        await post("/api/runtime/connect", {
+          url,
+          name: $("connect-name").value.trim(),
+          backend: $("connect-backend").value,
+        });
+        $("connect-url").value = "";
+        $("connect-name").value = "";
+        await refreshAll();
+      } catch (err) {
+        setStatus("Connect failed: " + err.message);
+      }
+    };
+  }
 
   setRoom(state.room);
   refreshAll();

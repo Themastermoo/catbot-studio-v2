@@ -329,15 +329,23 @@ pub fn render_desk_html(
 
     <!-- Room 6: Dual-GPU Setup & Health -->
     <section id="room-setup" class="room-view" hidden>
-      <div class="card">
-        <div class="row"><strong>⚡ Dual-GPU ComfyUI Runtime Health</strong><span id="setup-health-pill" class="pill">CHECKING…</span></div>
-        <div id="setup-health-note" class="mono"></div>
+      <!-- TOP (Default): Studio's Own Managed ComfyUI -->
+      <div class="card stack">
+        <div class="row">
+          <div>
+            <strong>🛠 Studio's Own ComfyUI (Default)</strong>
+            <div id="setup-health-note" class="mono"></div>
+          </div>
+          <span id="setup-health-pill" class="pill">CHECKING…</span>
+        </div>
+        <div id="setup-managed" class="stack"></div>
+        <div id="setup-studio-gpus" class="gpu-grid"></div>
       </div>
-      <div id="setup-managed" class="card stack"></div>
-      <div id="setup-gpus" class="gpu-grid"></div>
+
+      <!-- Job-to-GPU Routing -->
       <div class="card">
         <div class="row">
-          <strong>Job-to-GPU Routing</strong>
+          <strong>⚡ Which ComfyUI Runs Each Job</strong>
           <label class="row-start mono">Idle auto-stop (Studio-started only):
             <select id="setup-idle">
               <option value="15">15 minutes</option>
@@ -348,6 +356,36 @@ pub fn render_desk_html(
           </label>
         </div>
         <div id="setup-routing" class="stack"></div>
+      </div>
+
+      <!-- DOWN BELOW (Optional): Connect to an Already-Installed or Running ComfyUI -->
+      <div class="card stack">
+        <div class="row">
+          <div>
+            <strong>🔌 Connect to an Already-Installed or Running ComfyUI</strong>
+            <div class="muted">Prefer an existing ComfyUI install on this PC or one you already run manually? Connect it here instead.</div>
+          </div>
+        </div>
+        <div id="setup-external-gpus" class="gpu-grid"></div>
+        <form id="setup-connect-form" class="battle-top-grid" style="align-items:end">
+          <div class="field">
+            <label for="connect-url">Running ComfyUI Loopback URL</label>
+            <input id="connect-url" type="text" placeholder="http://127.0.0.1:8188" />
+          </div>
+          <div class="field">
+            <label for="connect-name">Label (optional)</label>
+            <input id="connect-name" type="text" placeholder="e.g. My Custom ComfyUI" />
+          </div>
+          <div class="row-start" style="padding-bottom:1px">
+            <select id="connect-backend" aria-label="GPU Backend">
+              <option value="amd">AMD</option>
+              <option value="nvidia">NVIDIA</option>
+              <option value="cpu">CPU</option>
+            </select>
+            <button type="submit" class="btn btn-accent">🔌 Connect</button>
+          </div>
+        </form>
+        <div id="setup-connected-list" class="stack"></div>
       </div>
     </section>
   </main>
